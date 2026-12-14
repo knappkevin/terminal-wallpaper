@@ -35,10 +35,8 @@ btop                            # system monitor TUI
 cmatrix                         # from aur cmatrix-git
 donut                           # from aur donut.c
 cava                            # audio visualizer
-asciiquarium --transparent      # from aur asciiquarium-git
+asciiquarium --transparent      # from aur asciiquarium-transparent-git
 cbonsai -li                     # from aur cbonsai
-journalctl -f -n 40 --no-pager -o short   # live log
-game of life                    # from idk
 
 ```
 

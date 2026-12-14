@@ -74,7 +74,9 @@ Item {
   // `runId` only ever increases: a bump tells the helper to run that
   // terminal's command again.
   readonly property var terminalDefaults: ({
-    command: screensaverCommand,
+    // Fresh installs and new terminals start on fastfetch; the screensaver
+    // loop stays available as a quick pick.
+    command: "fastfetch",
     // Large: centred with a margin, so a fresh install shows a frame with
     // corners to grab instead of a wall-to-wall terminal.
     posX: 10, posY: 10, sizeX: 80, sizeY: 80,
@@ -107,6 +109,15 @@ Item {
       { label: "Screensaver", command: screensaverCommand, bin: "ttfx" },
       { label: "fastfetch", command: "fastfetch" },
       { label: "btop", command: "btop" },
+      // Conway's Life in two theme colours: a newborn joins the team most of
+      // its three parents are on. gawk ships with Arch's base, so nothing to
+      // install. S: seconds per generation, Q: still frames before a fresh
+      // start, GEN: generations before one anyway. C1/C2: theme palette slots
+      // 0-7. Default 2/4 (green/blue): of the 25 installed themes only one
+      // paints either slot red, and they are the furthest apart of any pair in
+      // the worst theme. Slot 1 is red itself and slot 5 is often red too
+      // (Matte Black: magenta = #D35F5F = its red).
+      { label: "Life", command: `gawk -v S=0.14 -v Q=15 -v GEN=3000 -v C1=2 -v C2=4 -v C=$(tput cols) -v L=$(tput lines) '@load "time";function s(  y,k,j,v,c){for(y=0;y<H;y++)for(k=0;k<K;k++){v=0;c=0;for(j=0;j<WK[k];j++)if(rand()<.3){v+=2^j;if(rand()<.5)c+=2^j}G[y,k]=v;D[y,k]=c}q=0;n=0}function sh(A,P1,P2,  y,k,c){for(y=0;y<H;y++)for(k=0;k<K;k++){c=A[y,k];P1[y,k]=and(or(lshift(c,1),and(rshift(A[y,P[k]],WK[P[k]]-1),1)),M[k]);P2[y,k]=or(rshift(c,1),lshift(and(A[y,N[k]],1),WK[k]-1))}}function ad(a1,a2,a3,b1,b2,c1,c2,c3,  x,s1,s2,s3,k1,k2,k3,k4,t1){x=xor(a1,a2);s1=xor(x,a3);k1=or(and(a1,a2),and(a3,x));x=xor(b1,b2);s2=xor(x,c1);k2=or(and(b1,b2),and(c1,x));s3=xor(c2,c3);k3=and(c2,c3);x=xor(s1,s2);S0=xor(x,s3);k4=or(and(s1,s2),and(s3,x));x=xor(k1,k2);t1=xor(x,k3);F4=or(or(and(k1,k2),and(k3,x)),and(t1,k4));S1=xor(t1,k4)}function fg(c){if(c==lf)return "";lf=c;return E "[3" c "m"}BEGIN{E=sprintf("%c",27);B=48;W=C-C%2;H=L*2;K=int((W+B-1)/B);for(k=0;k<K;k++){WK[k]=k<K-1?B:W-(K-1)*B;M[k]=2^WK[k]-1;P[k]=(k+K-1)%K;N[k]=(k+1)%K}for(i=0;i<256;i++){z="";lf=-1;for(j=0;j<2;j++){ta=and(rshift(i,j),1);tt=and(rshift(i,j+2),1);ba=and(rshift(i,j+4),1);bt=and(rshift(i,j+6),1);ct=tt?C2:C1;cb=bt?C2:C1;if(!ta&&!ba)z=z " ";else if(!ba)z=z fg(ct) "▀";else if(!ta)z=z fg(cb) "▄";else if(ct==cb)z=z fg(ct) "█";else{z=z E "[3" ct ";4" cb "m▀" E "[49m";lf=ct}}R[i]=z}srand();s();printf "%s",E "[?25l" E "[2J";for(;;){a=gettimeofday();o="";for(r=0;r<L;r++)for(k=0;k<K;k++){t=G[2*r,k];b=G[2*r+1,k];tc=D[2*r,k];bc=D[2*r+1,k];if(t==DT[r,k]&&b==DB[r,k]&&tc==DU[r,k]&&bc==DV[r,k])continue;DT[r,k]=t;DB[r,k]=b;DU[r,k]=tc;DV[r,k]=bc;o=o E "[" (r+1) ";" (k*B+1) "H";for(i=0;i<WK[k];i+=2)o=o R[and(rshift(t,i),3)+4*and(rshift(tc,i),3)+16*and(rshift(b,i),3)+64*and(rshift(bc,i),3)]}printf "%s",o;fflush();sh(G,EW,EE);sh(D,UW,UE);d=0;for(y=0;y<H;y++){u=y?y-1:H-1;w=y<H-1?y+1:0;for(k=0;k<K;k++){ad(EW[u,k],G[u,k],EE[u,k],EW[y,k],EE[y,k],EW[w,k],G[w,k],EE[w,k]);v=G[y,k];h=and(and(S1,xor(F4,M[k])),or(S0,v));ad(UW[u,k],D[u,k],UE[u,k],UW[y,k],UE[y,k],UW[w,k],D[w,k],UE[w,k]);Z[y,k]=h;Y[y,k]=or(and(D[y,k],h),and(and(h,xor(v,M[k])),S1));d+=h!=v}}for(y=0;y<H;y++)for(k=0;k<K;k++){G[y,k]=Z[y,k];D[y,k]=Y[y,k]}q=d<H*K/20?q+1:0;if(q>Q||++n>GEN)s();z=S-(gettimeofday()-a);if(z>0)sleep(z)}}'` },
       // Rainbow (the theme palette, cycled per column, which is the closest
       // stock cmatrix gets to a gradient), bold, asynchronous, characters
       // changing as they fall, stepping half as fast as the default.

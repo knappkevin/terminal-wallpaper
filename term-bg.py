@@ -221,14 +221,9 @@ def hex_to_rgba(color, alpha):
     return Gdk.RGBA(r, g, b, max(0.0, min(1.0, alpha)))
 
 
-# Each terminal's command when its settings carry none: the omarchy screensaver
-# loop (Service.qml's default, kept in step by hand).
-DEFAULT_COMMAND = (
-    "while true; do ttfx -i ~/.config/omarchy/branding/screensaver.txt "
-    "--frame-rate 40 --canvas-width 0 --canvas-height 0 --reuse-canvas "
-    "--anchor-canvas c --anchor-text c --random-effect --no-eol "
-    "--no-restore-cursor; done"
-)
+# Each terminal's command when its settings carry none: fastfetch, matching
+# Service.qml's default (kept in step by hand).
+DEFAULT_COMMAND = "fastfetch"
 
 # A change to any of these needs a fresh VTE child. A live set_font() (no
 # respawn) reflows the existing buffer but leaves a stale scroll offset from

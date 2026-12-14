@@ -16,9 +16,17 @@
 
 ![Asciiquarium](asciiquarium.png)
 
+## Life
+
+![Life](life.png)
+
 ## Cbonsai
 
 ![Cbonsai](cbonsai.png)
+
+## Fastfetch
+
+![Fastfetch](fastfetch.png)
 
 ## Omarchy logo
 
