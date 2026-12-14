@@ -124,9 +124,12 @@ def _read_regular_file(path, cap=CONFIG_MAX):
     unreadable, or oversized file. The open and the fstat happen on the same fd,
     so there is no check-then-open race and the size cap cannot be escaped
     through a substituted symlink; os.read then reads exactly the fstat'd size.
+    O_NONBLOCK makes a FIFO planted at the path fail the regular-file check
+    instead of blocking the main loop in open(); it changes nothing for a
+    regular file.
     """
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
     except OSError:
         return None
     try:
@@ -252,7 +255,7 @@ def _num(value, default, lo, hi):
         return default
     try:
         num = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # OverflowError: an int past float range
         return default
     if not math.isfinite(num):
         return default
@@ -902,7 +905,13 @@ class TerminalWallpaper:
         pass VTE still reports its default 80x24 pty, so a program that reads
         its size once at startup (cava) would draw as if the terminal were 24
         rows tall. Poll briefly, then spawn regardless rather than not at all.
+        The pending poll is kept in terminal._spawn_poll so a restart or
+        rebuild can cancel it; otherwise it would spawn a second child next to
+        the one the restart started.
         """
+        terminal._spawn_poll = 0
+        if terminal not in self._slot_of:
+            return GLib.SOURCE_REMOVE  # rebuilt away while we waited
         allocated = (terminal.get_realized()
                      and terminal.get_allocated_width() > 1
                      and terminal.get_allocated_height() > 1
@@ -910,8 +919,13 @@ class TerminalWallpaper:
         if allocated or tries >= 40:  # ~2 s
             self.spawn(terminal)
             return GLib.SOURCE_REMOVE
-        GLib.timeout_add(50, self._spawn_when_sized, terminal, tries + 1)
+        terminal._spawn_poll = GLib.timeout_add(50, self._spawn_when_sized, terminal, tries + 1)
         return GLib.SOURCE_REMOVE
+
+    def _cancel_spawn_poll(self, terminal):
+        if getattr(terminal, "_spawn_poll", 0):
+            GLib.source_remove(terminal._spawn_poll)
+            terminal._spawn_poll = 0
 
     def _build_slot(self, fixed, visual, monitor, geom, k, tcfg, theme):
         """Create terminal k's tint, VTE and gate (bottom to top) in `fixed`."""
@@ -1172,7 +1186,12 @@ class TerminalWallpaper:
             terminal = slot.terminal
             terminal.disconnect(slot.child_id)
             self._cancel_restart(terminal)
+            self._cancel_spawn_poll(terminal)
             self._resume_terminal(terminal)
+            # Destroying the widget only hangs up the pty; a descendant that
+            # ignores SIGHUP would outlive it untracked, and the rebuilt
+            # surface would start a second copy beside it.
+            self._kill_child(terminal)
             self.child_pids.pop(terminal, None)
             del self._slot_of[terminal]
         self._rebuilding = True
@@ -1290,7 +1309,7 @@ class TerminalWallpaper:
         if fresh["debug"] != old["debug"]:
             # --debug is fixed at process spawn, so a toggle needs a fresh
             # process: exit and let omarchy-shell relaunch us with the flag.
-            self._resume_all()  # os._exit skips run()'s cleanup
+            self._kill_all_children()  # os._exit skips run()'s cleanup
             os._exit(0)
         respawn = terminals_to_respawn(old, fresh)
         self.cfg = fresh
@@ -1495,6 +1514,7 @@ class TerminalWallpaper:
         """Kill this terminal's child and run its command again on a cleared
         screen. The other terminals are untouched."""
         self._cancel_restart(terminal)
+        self._cancel_spawn_poll(terminal)
         self._resume_terminal(terminal)  # SIGKILL works on a stopped child too; this lets its descendants see the hangup
         self._kill_child(terminal)
         terminal.reset(True, True)
@@ -1511,17 +1531,34 @@ class TerminalWallpaper:
             return
         try:
             pgid = os.getpgid(pid)
-            if pgid != os.getpgrp():
+        except ProcessLookupError:
+            # The leader is already reaped. VTE children lead their own
+            # session, so the group id is the child's pid, and the group
+            # outlives its leader while any member remains.
+            pgid = pid
+        except OSError as exc:
+            self._dbg("kill_child getpgid %s failed: %r" % (pid, exc))
+            pgid = None
+        if pgid is not None and pgid != os.getpgrp():
+            try:
                 os.killpg(pgid, signal.SIGKILL)
                 return
-        except ProcessLookupError:
-            return
-        except OSError as exc:
-            self._dbg("kill_child group %s failed: %r" % (pid, exc))
+            except ProcessLookupError:
+                return
+            except OSError as exc:
+                self._dbg("kill_child group %s failed: %r" % (pgid, exc))
         try:
             os.kill(pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+
+    def _kill_all_children(self):
+        """Every exit path: resume (a stopped group must not be left behind)
+        and kill each terminal's process group."""
+        for terminal in list(self.child_pids):
+            self._resume_terminal(terminal)
+            self._kill_child(terminal)
+        self.child_pids.clear()
 
     def _cancel_restart(self, terminal):
         if terminal._restart_source:
@@ -1679,8 +1716,8 @@ class TerminalWallpaper:
         try:
             Gtk.main()
         finally:
-            # Never leave the wallpaper's children stopped behind us.
-            self._resume_all()
+            # Never leave the wallpaper's children stopped or running behind us.
+            self._kill_all_children()
 
     def _on_sighup(self):
         self._dbg("SIGHUP received")

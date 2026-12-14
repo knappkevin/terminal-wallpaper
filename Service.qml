@@ -299,10 +299,13 @@ Item {
     }
   }
 
+  // A restart goes through the dependency check, which starts the helper when
+  // it passes: a package removed while the helper ran (it crashes on its next
+  // start) is noticed here instead of being respawned on the backoff forever.
   Timer {
     id: helperRestart
     interval: 1200
-    onTriggered: if (root.active && root.depsOk && !helperProc.running) helperProc.running = true
+    onTriggered: if (root.active && !helperProc.running) root.checkDeps()
   }
 
   // Pause on lock: SIGUSR1 = locked, SIGUSR2 = unlocked. term-bg.py ignores
@@ -368,6 +371,11 @@ Item {
     onExited: function(code) {
       root.depsOk = (code === 0)
       root.depsChecked = true
+      if (!root.depsOk && !root.depsWarned) {
+        root.depsWarned = true
+        depsNotify.running = true
+      }
+      if (root.depsOk) root.depsWarned = false
       root.startHelper()
     }
   }
@@ -376,6 +384,58 @@ Item {
   // else would notice, since the plugin stays up across a package install.
   function checkDeps() {
     if (!depCheck.running) depCheck.running = true
+  }
+
+  // Without the packages nothing shows on the desktop at all, so say so once
+  // each time they go missing (a fresh install included), pointing at the
+  // menu's Install button. Fixed text; nothing from outside reaches it.
+  property bool depsWarned: false
+  Process {
+    id: depsNotify
+    command: ["timeout", "-k", "5", "10", "notify-send", "-a", "Terminal Wallpaper",
+              "Terminal Wallpaper needs vte3 and gtk-layer-shell",
+              "Double-click the desktop and press Install."]
+  }
+
+  // The menu's Install button. It opens Omarchy's own floating install
+  // terminal (the one the system-update widget uses) on a fixed command, so
+  // the package manager and its sudo prompt run in plain view, and only when
+  // the user clicks. The launcher builds a `bash -c` string from its
+  // argument, so the command must stay a constant; no IPC verb reaches it.
+  readonly property string depsInstallCommand: "omarchy-pkg-add vte3 gtk-layer-shell"
+  // Say what is about to run before sudo asks for the password. Built only
+  // from the constant above, which holds no quotes.
+  readonly property string depsInstallScript:
+    "printf '%s\\n' 'Terminal Wallpaper is installing its dependencies:' '$ " + depsInstallCommand + "'; " + depsInstallCommand
+  Process {
+    id: depsInstallProc
+    command: ["omarchy-launch-floating-terminal-with-presentation", root.depsInstallScript]
+  }
+  // The launcher returns at once, so a double click would open two install
+  // terminals; clicks within ten seconds of a launch are ignored.
+  property real depsInstallAt: 0
+  function installDeps() {
+    if (depsOk || depsInstallProc.running || Date.now() - depsInstallAt < 10000) return
+    depsInstallAt = Date.now()
+    depsInstallProc.running = true
+    depsWatch.tries = 0
+    depsWatch.restart()
+    // The menu holds exclusive keyboard focus, so the terminal couldn't take
+    // the password while it stayed open.
+    closeMenu()
+  }
+  // The launcher detaches the terminal, so its exit says nothing about the
+  // install. Re-check until the packages are present (the check starts the
+  // helper), for at most ten minutes.
+  Timer {
+    id: depsWatch
+    property int tries: 0
+    interval: 3000
+    repeat: true
+    onTriggered: {
+      if (root.depsOk || ++tries > 200) { stop(); return }
+      root.checkDeps()
+    }
   }
 
   // Change-wallpaper tile: delegates to the stock background switcher.
@@ -487,6 +547,11 @@ Item {
   property int selected: 0
   property var draftTerminals: terminalsSetting()
   property string draftCommand: String(terminalDefaults.command)
+  // True while the command field holds text that came over IPC (setCommand)
+  // rather than from the user. Until the user types in the field or presses
+  // Run, every save keeps the terminal's saved command, so no other control
+  // (a nudge, a slider, a tab switch) can apply the injected text.
+  property bool commandFromIpc: false
   property real draftFontSize: terminalDefaults.fontSize
   property real draftOpacity: terminalDefaults.bgOpacity
   property real draftPosX: terminalDefaults.posX
@@ -520,6 +585,7 @@ Item {
     selected = k
     var t = draftTerminals[k]
     draftCommand = String(t.command)
+    commandFromIpc = false
     draftFontSize = num(t.fontSize, terminalDefaults.fontSize)
     draftOpacity = num(t.bgOpacity, terminalDefaults.bgOpacity)
     draftPosX = num(t.posX, terminalDefaults.posX)
@@ -532,13 +598,18 @@ Item {
 
   function terminalFromDrafts() {
     return {
-      command: draftCommand,
+      command: commandFromIpc ? savedCommand(selected) : draftCommand,
       posX: draftPosX, posY: draftPosY, sizeX: draftSizeX, sizeY: draftSizeY,
       fontSize: draftFontSize,
       bgOpacity: draftOpacity,
       interactive: draftInteractive,
       runId: draftRunId
     }
+  }
+
+  function savedCommand(k) {
+    var t = terminalsSetting()[k]
+    return t ? String(t.command) : String(terminalDefaults.command)
   }
 
   function storeDrafts() {
@@ -606,7 +677,7 @@ Item {
     beginEdit()
     adding = false
     menuOpen = true
-    if (!depsOk) checkDeps()  // packages may have been installed since
+    checkDeps()  // packages may have been installed or removed since
     checkMissing()
     refreshWallpaper()
     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
@@ -704,6 +775,7 @@ Item {
   // terminal through the SIGHUP reload; an unchanged one bumps its runId,
   // which the helper reads as "run it again", leaving the others running.
   function runCommand() {
+    commandFromIpc = false
     var saved = terminalsSetting()[selected]
     if (saved && draftCommand === String(saved.command)) draftRunId = draftRunId + 1
     commit()
@@ -888,11 +960,18 @@ Item {
     function refresh() { root.checkDeps(); root.nudgeHelper() }
     // Fills the first terminal's command field and opens the menu on it, so
     // applying it takes the user's own Run. Anything that can reach this IPC
-    // must not be able to store a command that runs at every login unseen.
+    // must not be able to store a command that runs at every login unseen:
+    // commandFromIpc keeps every other save on the saved command, and the
+    // text is flattened to one visible line (controls, line and paragraph
+    // separators, invisible format and bidi characters, runs of whitespace)
+    // so nothing can hide past the start of the field.
     function setCommand(command: string): string {
-      var c = String(command).replace(/[\x00-\x08\x0a-\x1f\x7f]/g, " ").slice(0, 4096)
+      var c = String(command)
+        .replace(/[\x00-\x1f\x7f-\x9f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb]/g, " ")
+        .replace(/\s+/g, " ").trim().slice(0, 4096)
       root.openTerminalMenu(0)
       root.draftCommand = c
+      root.commandFromIpc = true
       return "opened the menu with it filled in; press Run to apply"
     }
     function status(): string {
@@ -1069,6 +1148,9 @@ Item {
       MouseArea {
         id: frameMouse
         anchors.fill: parent
+        // Without the packages there are no terminals to pick or move, so the
+        // desktop frames and their handles stay hidden until the check passes.
+        visible: root.depsOk
         hoverEnabled: true
         property bool dragging: false
         property point press
@@ -1108,7 +1190,7 @@ Item {
           required property int index
           readonly property var entry: root.draftTerminals[index] || root.terminalDefaults
           readonly property bool hot: root.hoverIndex === index
-          visible: index !== root.selected
+          visible: root.depsOk && index !== root.selected
           x: editorArea.width * root.num(entry.posX, 0) / 100
           y: editorArea.height * root.num(entry.posY, 0) / 100
           width: editorArea.width * root.num(entry.sizeX, 100) / 100
@@ -1139,6 +1221,7 @@ Item {
       // The selected terminal, drawn on top with its resize corners.
       Rectangle {
         id: frame
+        visible: root.depsOk
         x: editorArea.width * root.draftPosX / 100
         y: editorArea.height * root.draftPosY / 100
         width: editorArea.width * root.draftSizeX / 100
@@ -1238,7 +1321,7 @@ Item {
             }
             var dx = event.key === Qt.Key_Left ? -root.nudgeStep : event.key === Qt.Key_Right ? root.nudgeStep : 0
             var dy = event.key === Qt.Key_Up ? -root.nudgeStep : event.key === Qt.Key_Down ? root.nudgeStep : 0
-            if (dx === 0 && dy === 0) return
+            if (dx === 0 && dy === 0 || !root.depsOk) return
             if (event.modifiers & Qt.ShiftModifier) root.setSize(root.draftSizeX + dx, root.draftSizeY + dy)
             else root.nudge(dx, dy)
             event.accepted = true
@@ -1320,14 +1403,42 @@ Item {
               width: flick.width
               spacing: Style.spacing.lg
 
-              Text {
+              Column {
                 visible: root.depsChecked && !root.depsOk
-                text: "Missing dependencies. Run: omarchy pkg add vte3 gtk-layer-shell"
-                color: Commons.Color.urgent
-                font.family: Style.font.family
-                font.pixelSize: Style.font.bodySmall
-                wrapMode: Text.WordWrap
                 width: parent.width
+                spacing: Style.spacing.sm
+                Text {
+                  text: "Terminal Wallpaper needs vte3 and gtk-layer-shell. Install opens a terminal that runs this and asks for your password:"
+                  textFormat: Text.PlainText
+                  color: Commons.Color.urgent
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.bodySmall
+                  wrapMode: Text.WordWrap
+                  width: parent.width
+                }
+                Row {
+                  // Inset so the button's outline isn't cut by the scroll
+                  // area's clip at the card's edge.
+                  width: parent.width - Math.max(2, Style.space(2))
+                  spacing: Style.spacing.sm
+                  TextField {
+                    width: parent.width - installButton.width - parent.spacing
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: root.depsInstallCommand
+                    readOnly: true
+                    selectByMouse: true
+                    foreground: Commons.Color.menu.text
+                  }
+                  Button {
+                    id: installButton
+                    text: "Install"
+                    bordered: true
+                    foreground: Commons.Color.menu.text
+                    tooltipText: "Install the missing packages in a terminal"
+                    anchors.verticalCenter: parent.verticalCenter
+                    onClicked: root.installDeps()
+                  }
+                }
               }
 
               // --------------------------------------------- terminals
@@ -1335,6 +1446,9 @@ Item {
               // to the selected tab.
               Item {
                 id: tabbedSection
+                // Everything about the terminals is useless until the packages
+                // are installed; the dependency notice above is all there is.
+                visible: root.depsOk
                 readonly property real edge: Math.max(1, Style.space(1))
                 // Opaque, so the selected tab can cover the panel's top edge.
                 readonly property color panelFill: Qt.tint(Commons.Color.menu.background, Qt.alpha(Commons.Color.menu.text, 0.07))
@@ -1382,7 +1496,7 @@ Item {
                           foreground: Commons.Color.menu.text
                           // Show the start of a long command, not its tail.
                           onTextChanged: if (!activeFocus) cursorPosition = 0
-                          onTextEdited: root.draftCommand = text
+                          onTextEdited: { root.draftCommand = text; root.commandFromIpc = false }
                           onEditingFinished: { root.commit(); root.checkMissing() }
                           Keys.onReturnPressed: root.runCommand()
                           Keys.onEnterPressed: root.runCommand()
@@ -1705,6 +1819,7 @@ Item {
 
                 Toggle {
                   label: "Pause when covered"
+                  visible: root.depsOk
                   description: "Freeze the commands while windows, the lock screen or a sleeping display hide them. Saves power."
                   checked: root.draftPause
                   foreground: Commons.Color.menu.text
