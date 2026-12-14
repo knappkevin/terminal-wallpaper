@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Terminal Wallpaper helper (thin).
 
-Renders a transparent VTE terminal on the Wayland BOTTOM layer (above the
+Renders transparent VTE terminals on the Wayland BOTTOM layer (above the
 QML wallpaper the plugin now renders, below every normal window). Empty and
 erased cells are see-through, so the wallpaper behind shows through the
-text. A flat tint rectangle under the terminal gives the configured
+text. A flat tint rectangle under each terminal gives its configured
 background opacity.
 
 The wallpaper image, theme palette and the 420ms reveal transition are all
@@ -17,15 +17,35 @@ respawned by the plugin on exit.
 Theme palette + settings are re-applied in place on SIGHUP, which the plugin
 sends whenever the shell's Color singleton changes (the same event stock's
 UI reacts to) or when the settings file changes.
+
+While the wallpaper cannot be seen (session locked, monitor in DPMS off, or
+covered by a fullscreen/maximised window set) the terminal's child process
+group is SIGSTOPped and resumed with SIGCONT. The decision comes from explicit
+Hyprland state (request + event sockets), not frame callbacks, the same way
+mpvpaper --auto-mode and Wallpaper Engine do it. The frozen last frame stays
+on screen; no surface is ever unmapped.
 """
+
+import signal
+
+# The plugin signals us on session lock (SIGUSR1) / unlock (SIGUSR2). A signal
+# that lands before run() installs the real handlers would kill the helper
+# (default action: terminate), so ignore both before anything else -- even
+# before the heavy gi imports below, which take a noticeable moment.
+signal.signal(signal.SIGUSR1, signal.SIG_IGN)
+signal.signal(signal.SIGUSR2, signal.SIG_IGN)
 
 import argparse
 import json
+import math
 import os
-import signal
+import re
+import socket
 import stat
 import subprocess
 import sys
+import time
+import unicodedata
 
 import gi
 
@@ -37,6 +57,40 @@ gi.require_version("GtkLayerShell", "0.1")
 from gi.repository import Gdk, GLib, GLibUnix, Gtk, GtkLayerShell, Pango, Vte
 
 THEME_COLORS_PATH = "~/.local/state/omarchy/current/theme/colors.toml"
+
+# Every terminal costs a VTE plus a bash per monitor; a runaway settings file
+# must not be able to spawn hundreds.
+MAX_TERMINALS = 16
+
+# Hyprland request socket: a reply larger or slower than this is a
+# misbehaving peer; callers treat the failure as "leave state unchanged".
+HYPR_MAX_REPLY = 8 * 1024 * 1024
+HYPR_DEADLINE = 2.0
+
+_PYTHON_NAME = re.compile(r"^python[0-9.]*$")
+# Interpreter flags that take a separate argument.
+_PYTHON_ARG_FLAGS = ("-X", "-W")
+
+
+def is_helper_cmdline(parts, cwd=None):
+    """True when a /proc cmdline (list of args) is a python interpreter
+    running exactly this script. Matching on the bare file name would hit an
+    editor or pager that merely has a term-bg.py open."""
+    parts = [p for p in parts if p]
+    if len(parts) < 2 or not _PYTHON_NAME.match(os.path.basename(parts[0])):
+        return False
+    i = 1
+    while i < len(parts) and parts[i].startswith("-"):
+        if parts[i] in ("-c", "-m") or parts[i].startswith("-c") or parts[i].startswith("-m"):
+            return False  # not running a script file
+        i += 2 if parts[i] in _PYTHON_ARG_FLAGS else 1
+    if i >= len(parts):
+        return False
+    script = parts[i]
+    if cwd and not os.path.isabs(script):
+        script = os.path.join(cwd, script)
+    return os.path.realpath(script) == os.path.realpath(__file__)
+
 
 # (Terminal widget is sized to whole VTE cells and aligned to the bar by
 # _cell_aligned_rect -- no fixed pixel inset needed here.)
@@ -167,33 +221,159 @@ def hex_to_rgba(color, alpha):
     return Gdk.RGBA(r, g, b, max(0.0, min(1.0, alpha)))
 
 
-def load_config(path):
-    # Canonical defaults live in Service.qml (`defaults`); the plugin always
-    # writes a complete merged config, so these are only safety fallbacks for
-    # a hand-edited file that drops a key.
-    cfg = {}
+# Each terminal's command when its settings carry none: the omarchy screensaver
+# loop (Service.qml's default, kept in step by hand).
+DEFAULT_COMMAND = (
+    "while true; do ttfx -i ~/.config/omarchy/branding/screensaver.txt "
+    "--frame-rate 40 --canvas-width 0 --canvas-height 0 --reuse-canvas "
+    "--anchor-canvas c --anchor-text c --random-effect --no-eol "
+    "--no-restore-cursor; done"
+)
+
+# A change to any of these needs a fresh VTE child. A live set_font() (no
+# respawn) reflows the existing buffer but leaves a stale scroll offset from
+# the old cell size, so the top of the output stays scrolled off ("stuck at
+# the top, cut off") -- most visible after a max->min size swing. Respawning
+# re-runs the command against a reset terminal, regenerating the output at the
+# new size with a clean viewport. The same applies to a size change: a one-shot
+# command (fastfetch) prints once at spawn size and will not re-fit a larger
+# surface. Position (posX/posY) is intentionally excluded -- moving a terminal
+# never needs a re-render -- and so are colours, opacity and interactivity.
+# runId is the "Run" button: any change reruns the command. (A shared
+# fontFamily change respawns every terminal; see terminals_to_respawn.)
+RESPAWN_KEYS = ("command", "fontSize", "sizeX", "sizeY", "runId")
+
+
+def _bool(value, default):
+    """`value` when it is a real JSON boolean, else `default`: a hand-edited
+    "no" must not read as true the way bool("no") does."""
+    return value if isinstance(value, bool) else default
+
+
+def _num(value, default, lo, hi):
+    """`value` as a float clamped to [lo, hi]; `default` when it is not a
+    finite number (a bool is not a number here)."""
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(num):
+        return default
+    return max(lo, min(hi, num))
+
+
+def normalize_terminal(raw):
+    """One terminal's settings from a JSON object, every value coerced and
+    clamped; a missing or unusable one falls back to its default."""
+    command = raw.get("command")
+    return {
+        "command": command if isinstance(command, str) else DEFAULT_COMMAND,
+        # Default: 80% of the screen, centred, so a new install shows a frame
+        # with corners to grab rather than a wall-to-wall terminal.
+        "posX": _num(raw.get("posX"), 10.0, 0.0, 100.0),
+        "posY": _num(raw.get("posY"), 10.0, 0.0, 100.0),
+        "sizeX": _num(raw.get("sizeX"), 80.0, 1.0, 100.0),
+        "sizeY": _num(raw.get("sizeY"), 80.0, 1.0, 100.0),
+        "fontSize": _num(raw.get("fontSize"), 13.0, 1.0, 200.0),
+        "bgOpacity": _num(raw.get("bgOpacity"), 0.0, 0.0, 1.0),
+        "interactive": _bool(raw.get("interactive"), False),
+        "runId": int(_num(raw.get("runId"), 0, -(2 ** 53), 2 ** 53)),
+    }
+
+
+def load_config(path, strict=False):
+    """Settings file -> {"terminals": [per-terminal dicts, stacking order,
+    later on top], plus the keys every terminal shares}.
+
+    Canonical defaults live in Service.qml; the plugin always writes a complete
+    merged file, so the defaults here are only safety fallbacks for a
+    hand-edited one that drops a key. A legacy file (no usable "terminals"
+    array) carries one terminal's settings at the top level."""
+    data = {}
     if path:
+        raw = _read_regular_file(path)
         try:
-            raw = _read_regular_file(path)
-            if raw is not None:
-                data = json.loads(raw.decode("utf-8", "replace"))
-                if isinstance(data, dict):
-                    cfg.update(data)
-        except ValueError as exc:
+            if raw is None:
+                raise ValueError("missing, symlinked, or oversized")
+            parsed = json.loads(raw.decode("utf-8", "replace"))
+            if not isinstance(parsed, dict):
+                raise ValueError("not a JSON object")
+            data = parsed
+        except Exception as exc:  # noqa: BLE001 -- also RecursionError from deeply nested JSON
+            # strict (a live reload): keep the settings already applied, since
+            # this is most likely a hand edit in progress or a file caught
+            # mid-write. At startup there is nothing to keep: use defaults.
+            if strict:
+                raise
             print("term-bg: failed to read config: %s" % exc, file=sys.stderr)
-    cfg["command"] = str(cfg.get("command") or "")
-    cfg["fontFamily"] = str(cfg.get("fontFamily") or "monospace")
-    cfg["fontSize"] = float(cfg.get("fontSize", 14)) or 14
-    cfg["fgColor"] = str(cfg.get("fgColor") or "#dddddd")
-    cfg["bgColor"] = str(cfg.get("bgColor") or "#111111")
-    cfg["bgOpacity"] = float(cfg.get("bgOpacity", 0.0))
-    cfg["autoRestart"] = bool(cfg.get("autoRestart", False))
-    cfg["cursorVisible"] = bool(cfg.get("cursorVisible", False))
-    cfg["useTheme"] = bool(cfg.get("useTheme", True))
-    cfg["interactive"] = bool(cfg.get("interactive", False))
-    for key in ("posX", "posY", "sizeX", "sizeY"):
-        cfg[key] = float(cfg.get(key, 0 if key in ("posX", "posY") else 100))
-    return cfg
+    entries = data.get("terminals")
+    terminals = []
+    if isinstance(entries, list):
+        # Cap before normalising: MAX_TERMINALS keeps the first entries.
+        terminals = [normalize_terminal(e)
+                     for e in [e for e in entries if isinstance(e, dict)][:MAX_TERMINALS]]
+    if not terminals:
+        terminals = [normalize_terminal(data)]
+    return {
+        "terminals": terminals,
+        "fontFamily": str(data.get("fontFamily") or "monospace"),
+        "fgColor": str(data.get("fgColor") or "#dddddd"),
+        "bgColor": str(data.get("bgColor") or "#111111"),
+        "autoRestart": _bool(data.get("autoRestart"), False),
+        "cursorVisible": _bool(data.get("cursorVisible"), False),
+        "useTheme": _bool(data.get("useTheme"), True),
+        "pauseWhenCovered": _bool(data.get("pauseWhenCovered"), True),
+        "debug": _bool(data.get("debug"), False),
+    }
+
+
+def terminals_to_respawn(old, new):
+    """Indices of the terminals whose command must restart when the config goes
+    from `old` to `new`; None when the terminal count changed, which needs a
+    rebuild of every surface instead."""
+    a, b = old["terminals"], new["terminals"]
+    if len(a) != len(b):
+        return None
+    if old["fontFamily"] != new["fontFamily"]:
+        return list(range(len(b)))
+    return [k for k, (x, y) in enumerate(zip(a, b))
+            if any(x[key] != y[key] for key in RESPAWN_KEYS)]
+
+
+def _covered_by(rect, others, n=12):
+    """True when every sample point of `rect` (x, y, w, h) lies inside one of
+    `others`: the rect has no exposed surface."""
+    if not others:
+        return False
+    x, y, w, h = rect
+    for a in range(n + 1):
+        for b in range(n + 1):
+            px = x + w * a / n
+            py = y + h * b / n
+            if not any(ox <= px <= ox + ow and oy <= py <= oy + oh
+                       for ox, oy, ow, oh in others):
+                return False
+    return True
+
+
+def terminal_at(rects, x, y):
+    """Index of the terminal a click at the point picks, None on bare
+    wallpaper. Normally the topmost rect containing it (later entries draw on
+    top). But a terminal under it that is buried -- the ones stacked above it
+    cover all of it, so it has no exposed surface anywhere -- wins instead, or
+    it could never be picked. Service.qml's editor applies the same rule."""
+    top = hidden = None
+    for k in range(len(rects) - 1, -1, -1):
+        rx, ry, rw, rh = rects[k]
+        if not (rx <= x < rx + rw and ry <= y < ry + rh):
+            continue
+        if top is None:
+            top = k
+        elif hidden is None and _covered_by(rects[k], rects[k + 1:]):
+            hidden = k
+    return hidden if hidden is not None else top
 
 
 def _rgba_mix(a, b, t):
@@ -216,7 +396,7 @@ def load_theme_colors():
     if raw is not None:
         try:
             data = tomllib.loads(raw.decode("utf-8", "replace"))
-        except tomllib.TOMLDecodeError as exc:
+        except Exception as exc:  # noqa: BLE001 -- TOMLDecodeError, RecursionError on deep nesting, ...
             print("term-bg: cannot read %s: %s" % (path, exc), file=sys.stderr)
 
     def rgb(r, g, b):
@@ -286,7 +466,10 @@ def resolve_theme(cfg):
 
 
 def apply_terminal_colors(terminal, theme, opacity):
-    bg = Gdk.RGBA(theme["bg"].red, theme["bg"].green, theme["bg"].blue, opacity)
+    # The widget carries no background of its own: centring shifts it, so its
+    # blank cells reach past the terminal rect. The tint paints the rect's
+    # background at `opacity` instead.
+    bg = Gdk.RGBA(theme["bg"].red, theme["bg"].green, theme["bg"].blue, 0.0)
     terminal.set_colors(theme["fg"], bg, theme["palette"])
     terminal.set_color_highlight(theme["sel_bg"])
     terminal.set_color_highlight_foreground(theme["sel_fg"])
@@ -294,27 +477,309 @@ def apply_terminal_colors(terminal, theme, opacity):
     terminal.set_color_cursor_foreground(theme["cursor_fg"])
 
 
+# ------------------------------------------------------- centre the output
+# Programs like fastfetch (one-shot) and donut (fixed frame redrawn from the
+# top-left) draw at the grid's top-left. We measure the block they drew, in
+# cells, and shift the whole terminal widget by whole pixels so the block's
+# centre lands on the terminal rect's centre.
+#
+# The box is the union of every measurement since the last spawn / geometry
+# change, so it only grows: an animated frame converges instead of jittering,
+# and a log that fills the screen grows to the full grid, where the shift is
+# zero. Once the box fills the grid nothing is measured any more, so
+# full-screen programs (btop, cmatrix) cost nothing here.
+#
+# Throttle, not debounce: an animation fires contents-changed continuously, so
+# a timer restarted on every event would never run.
+CENTER_THROTTLE_MS = 200
+
+
+def _cells(s):
+    """Display width of `s` in terminal cells (wide glyphs two, combining marks none)."""
+    if s.isascii():
+        return len(s)
+    n = 0
+    for ch in s:
+        if unicodedata.combining(ch):
+            continue
+        n += 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+    return n
+
+
+def split_screen_rows(text, cols):
+    """Visible-screen text -> one string per screen row. VTE's get_text joins
+    soft-wrapped rows into a single line, so cut those back at the grid width
+    to keep list index == screen row."""
+    rows = []
+    for line in text.split("\n"):
+        if cols <= 0 or _cells(line) <= cols:
+            rows.append(line)
+            continue
+        chunk, width = [], 0
+        for ch in line:
+            w = _cells(ch)
+            if width + w > cols:
+                rows.append("".join(chunk))
+                chunk, width = [], 0
+            chunk.append(ch)
+            width += w
+        rows.append("".join(chunk))
+    return rows
+
+
+def text_box(lines, cursor_row):
+    """Bounding box (c0, r0, c1, r1), inclusive cells, of the non-blank cells in
+    `lines` (one string per screen row); None if nothing is drawn.
+    `cursor_row` is the cursor's screen row or None. A one-shot command leaves
+    the cursor on the line after its output, and its last rows may be only
+    background-coloured spaces (fastfetch's colour blocks) that text can't
+    see, so the row above a cursor sitting below the block counts too."""
+    c0 = c1 = r0 = r1 = None
+    for r, line in enumerate(lines):
+        body = line.rstrip()
+        if not body:
+            continue
+        left = _cells(body[:len(body) - len(body.lstrip())])
+        right = _cells(body) - 1
+        c0 = left if c0 is None else min(c0, left)
+        c1 = right if c1 is None else max(c1, right)
+        r0 = r if r0 is None else r0
+        r1 = r
+    if r0 is None:
+        return None
+    if cursor_row is not None:
+        r1 = max(r1, min(cursor_row - 1, len(lines) - 1))
+    return (c0, r0, c1, r1)
+
+
+def union_box(a, b):
+    if a is None:
+        return b
+    return (min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3]))
+
+
+def _center_axis(start, length, rect_start, rect_len):
+    """Shift (whole px) that centres [start, start+length) on the rect's centre,
+    clamped so it stays inside the rect."""
+    lo = rect_start - start
+    hi = rect_start + rect_len - (start + length)
+    if lo > hi:
+        # Longer than the rect: can't fit, so keep the start (top-left of the
+        # output) visible rather than cropping both ends.
+        return lo
+    want = (2 * rect_start + rect_len - 2 * start - length) // 2
+    return max(lo, min(hi, want))
+
+
+def center_offset(box, cell, origin, rect):
+    """(dx, dy) in px to move the terminal widget so `box` (inclusive cells)
+    is centred in `rect` (x, y, w, h). `origin` is the widget's unshifted
+    top-left, `cell` the (w, h) cell size in px."""
+    cw, ch = cell
+    dx = _center_axis(origin[0] + box[0] * cw, (box[2] - box[0] + 1) * cw, rect[0], rect[2])
+    dy = _center_axis(origin[1] + box[1] * ch, (box[3] - box[1] + 1) * ch, rect[1], rect[3])
+    return dx, dy
+
+
+# ------------------------------------------------------------ Hyprland IPC
+# Fraction of the terminal's rect that opaque-ish windows must cover before the
+# terminal counts as hidden. Not 100%: gaps between tiled windows (and the
+# rounded corners) leave a few percent of wallpaper visible on a full screen.
+COVER_THRESHOLD = 0.92
+# Sampling grid for the union-of-rects coverage test: cheap, and the error is
+# far below the threshold's slack.
+COVER_GRID = (24, 14)
+LOCKED_REASON = "session locked"
+# Hyprland events after which the covered/DPMS state may have changed.
+PAUSE_EVENT_PREFIXES = (
+    "workspace", "moveworkspace", "focusedmon", "activespecial", "openwindow",
+    "closewindow", "movewindow", "fullscreen", "changefloatingmode",
+    "monitoradded", "monitorremoved",
+)
+# Omarchy 4.6's theme-intro cover (BackgroundIntro.qml) maps a full-screen
+# window on the BOTTOM layer with this namespace.
+INTRO_COVER_NAMESPACE = "omarchy-background"
+PAUSE_DEBOUNCE_MS = 150
+# Two frames at 60 Hz: long enough that the BACKGROUND hop reaches the
+# compositor as its own commit, short enough that the time spent under the
+# cover is barely visible.
+RESTACK_STEP_MS = 34
+
+
+def _hypr_socket_path(name):
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    signature = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+    if not runtime or not signature:
+        return None
+    return os.path.join(runtime, "hypr", signature, name)
+
+
+def hypr_request(command, timeout=1.0):
+    """One request over Hyprland's request socket, read to EOF, parsed as JSON.
+    Talks to the socket directly: no hyprctl process per query (this runs
+    every 2s plus on every window event). Raises on any failure, including a
+    reply past HYPR_MAX_REPLY bytes or HYPR_DEADLINE seconds (the per-recv
+    timeout alone lets a slowly streaming peer hold the GTK main loop)."""
+    path = _hypr_socket_path(".socket.sock")
+    if path is None:
+        raise OSError("no Hyprland instance in the environment")
+    deadline = time.monotonic() + HYPR_DEADLINE
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(timeout)
+        sock.connect(path)
+        sock.sendall(command.encode())
+        chunks = []
+        total = 0
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Hyprland reply deadline exceeded")
+            sock.settimeout(min(timeout, remaining))
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > HYPR_MAX_REPLY:
+                raise OSError("Hyprland reply too large")
+            chunks.append(chunk)
+    return json.loads(b"".join(chunks))
+
+
+def match_hypr_monitor(entries, model):
+    """Pick the `hyprctl monitors -j` entry for a GDK monitor: its model id
+    appears in the connector name or description. A lone monitor always
+    matches. None when nothing matches."""
+    for m in entries:
+        name = m.get("name") or ""
+        desc = m.get("description") or ""
+        if not model or model in name or model in desc:
+            return m
+    if len(entries) == 1:
+        return entries[0]
+    return None
+
+
+def cover_reason(mon, clients, rect):
+    """Why the terminal at `rect` (global logical px: x, y, w, h) on Hyprland
+    monitor entry `mon` is hidden by windows, or None when it is visible.
+    Considers mapped, non-hidden clients on the monitor's active workspace and
+    on its special workspace (when one is shown): any fullscreen one hides it
+    outright, otherwise the union of their rects must cover at least
+    COVER_THRESHOLD of `rect`."""
+    # By name: Hyprland 0.57 gives special workspaces no "id" (only
+    # address/name), so ids would never match a shown scratchpad's windows.
+    ws_names = {(mon.get("activeWorkspace") or {}).get("name"),
+                (mon.get("specialWorkspace") or {}).get("name")}
+    ws_names.discard(None)
+    ws_names.discard("")
+    boxes = []
+    for c in clients:
+        if not c.get("mapped") or c.get("hidden"):
+            continue
+        if (c.get("workspace") or {}).get("name") not in ws_names:
+            continue
+        if int(c.get("fullscreen") or 0) > 0:
+            return "fullscreen window"
+        x, y = c["at"]
+        w, h = c["size"]
+        boxes.append((x, y, x + w, y + h))
+    if not boxes:
+        return None
+    rx, ry, rw, rh = rect
+    gx, gy = COVER_GRID
+    hit = 0
+    for j in range(gy):
+        py = ry + (j + 0.5) * rh / gy
+        row = [b for b in boxes if b[1] <= py < b[3]]
+        if not row:
+            continue
+        for i in range(gx):
+            px = rx + (i + 0.5) * rw / gx
+            if any(b[0] <= px < b[2] for b in row):
+                hit += 1
+    frac = hit / float(gx * gy)
+    if frac >= COVER_THRESHOLD:
+        return "covered %d%%" % round(frac * 100)
+    return None
+
+
+class MonitorFixed(Gtk.Fixed):
+    """A Gtk.Fixed that always asks for exactly the monitor's size.
+
+    Centring moves the full-size terminal widget sideways, so part of it
+    sits outside the terminal rect (blank, unpainted cells) or past the
+    monitor edge. A plain Fixed grows its request to contain every child, the
+    window follows, the layer surface commits a buffer bigger than the
+    monitor, and Hyprland scales the whole wallpaper down to fit: the
+    "squashed" terminal. Pinning the request keeps the buffer monitor-sized;
+    the window clips whatever hangs over its edge."""
+
+    def __init__(self, width, height):
+        super().__init__()
+        self._size = (width, height)
+
+    def set_monitor_size(self, width, height):
+        if (width, height) != self._size:
+            self._size = (width, height)
+            self.queue_resize()
+
+    def do_get_preferred_width(self):
+        return self._size[0], self._size[0]
+
+    def do_get_preferred_height(self):
+        return self._size[1], self._size[1]
+
+
+class Slot:
+    """One terminal on one monitor: the VTE, the tint under it and the gate over
+    it. `rect` (monitor-local x, y, w, h) is what the tint and gate cover and
+    what the terminal centres in; `k` is the terminal's index in the config."""
+
+    __slots__ = ("k", "monitor", "terminal", "tint", "gate", "rect", "child_id", "font_key")
+
+    def __init__(self, k, monitor, terminal, tint, gate):
+        self.k = k
+        self.monitor = monitor
+        self.terminal = terminal
+        self.tint = tint
+        self.gate = gate
+        self.rect = (0, 0, 0, 0)
+        self.child_id = 0
+        self.font_key = None
+
+
 class TerminalWallpaper:
     def __init__(self, cfg, cfg_path, debug=False):
         self.cfg = cfg
         self.cfg_path = cfg_path
         self.debug = debug
+        # Per monitor i: windows[i], backdrops[i] (the full-monitor click
+        # target for bare wallpaper), monitors[i], _destroy_ids[i] and
+        # slots[i] (one Slot per configured terminal, in stacking order).
         self.windows = []
-        self.terminals = []
-        self.tints = []
+        self.backdrops = []
+        self.slots = []
         self.monitors = []
-        self._terminal_rects = []
+        self._destroy_ids = []
+        self._slot_of = {}  # Vte.Terminal -> Slot, for every live terminal
+        self._theme_bg = None
         self._bar_cache = []
         self.child_pids = {}
-        self.restart_delay = 1.0
-        self.restart_source = None
         self._reposition_pending = False
         self._rebuild_pending = False
         self._rebuilding = False
-        self.gates = []
-        self._win_handler_ids = []
         self._monitor_signaled = set()
         self._surface_sizes = {}
+        # Pause-when-hidden state. _paused maps terminal -> reason string while
+        # its child group is SIGSTOPped (absent/None = running).
+        self._paused = {}
+        self._locked = False
+        self._pause_source = None
+        self._ev_sock = None
+        self._ev_buf = b""
+        self._ev_backoff = 1
+        self._ev_retry_source = None
+        self._restack_source = None
 
     def _dbg(self, msg):
         # Best-effort breadcrumb trail (capped); only written when the helper
@@ -329,9 +794,15 @@ class TerminalWallpaper:
             # fd avoid a separate pathname lookup, so there is no check/open
             # race and the target is never followed.
             flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+            # O_NONBLOCK + S_ISREG: a FIFO planted at the path would otherwise
+            # block this open (or the write) and freeze the GTK main loop.
+            flags |= getattr(os, "O_NONBLOCK", 0)
             fd = os.open(p, flags, 0o600)
             try:
-                if os.fstat(fd).st_size > 2_000_000:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    return
+                if st.st_size > 2_000_000:
                     os.ftruncate(fd, 0)
                 os.write(fd, ("%.3f %s\n" % (_t.monotonic() % 100000, msg)).encode("utf-8", "replace"))
             finally:
@@ -342,8 +813,8 @@ class TerminalWallpaper:
     # ------------------------------------------------------------ per monitor
     def build_monitor(self, monitor):
         self._dbg("build_monitor entry")
-        mon_w, mon_h, tx, ty, tw, th = self._compute_geometry(monitor)
-        top_in, bot_in, left_in, right_in = self._bar_insets_for(monitor.get_geometry())
+        geom = self._logical_geometry(monitor)[0]
+        mon_w, mon_h = geom.width, geom.height
 
         win = Gtk.Window()
         win.set_title("terminal-wallpaper")
@@ -375,89 +846,38 @@ class TerminalWallpaper:
             GtkLayerShell.set_margin(win, edge, 0)
         GtkLayerShell.set_keyboard_mode(win, GtkLayerShell.KeyboardMode.NONE)
 
-        fixed = Gtk.Fixed()
+        fixed = MonitorFixed(mon_w, mon_h)
         win.add(fixed)
 
         # Full-screen transparent surface that forces the layer-shell window to
         # the whole monitor. A term-sized child would let bottom-anchoring
         # shrink the surface to the terminal's height and glue it to the bottom
-        # of the screen, ignoring posY. Only the terminal's rect is painted
-        # with the tint; the rest stays clear so the QML wallpaper shows
-        # through. Single flat fill -- no image, no scaling, no animation -- so
-        # there is nothing here that can crash the helper during a theme switch.
-        tint = Gtk.DrawingArea()
-        tint.set_size_request(mon_w, mon_h)
-        tint._rect = (tx, ty, tw, th)
-        tint.connect("draw", self._draw_tint)
-        # The tint DrawingArea spans the whole monitor (transparent outside the
-        # terminal rect), so it is what receives pointer events on the "wallpaper
-        # space" the terminal doesn't occupy -- the QML wallpaper behind never
-        # sees a click. Route double-clicks there to the menu, same as the VTE.
-        tint.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
-        tint.connect("button-press-event", self._on_tint_press)
-        fixed.put(tint, 0, 0)
-        self.tints.append(tint)
-
-        terminal = Vte.Terminal()
-        terminal.set_scrollback_lines(0)
-        terminal.set_mouse_autohide(True)
-        terminal.set_cursor_blink_mode(Vte.CursorBlinkMode.OFF)
-
-        if visual:
-            terminal.set_visual(visual)
-        # This VTE build never paints cells whose background is the default
-        # (regardless of clear-background or alpha), which is ideal here: empty
-        # AND erased cells stay see-through so the wallpaper behind shows
-        # through, and app erases can never leave an opaque slab. Only
-        # explicitly colored cells get painted by VTE.
-        terminal.set_clear_background(False)
-
-        font = Pango.FontDescription("%s %d" % (self.cfg["fontFamily"], int(self.cfg["fontSize"])))
-        terminal.set_font(font)
-
-        # Round to whole VTE cells and align the grid flush to the bar so the
-        # sub-cell remainder lands on the non-bar side (no "gap of nothing"
-        # between bar and text). get_char_width/height are valid right after
-        # set_font, before realize.
-        cell_w = terminal.get_char_width() or 0
-        cell_h = terminal.get_char_height() or 0
-        self._cell_w, self._cell_h = cell_w, cell_h
-        term_x, term_y, term_w, term_h = self._cell_aligned_rect(
-            tx, ty, tw, th, top_in, bot_in, left_in, right_in, cell_w, cell_h)
-        terminal.set_size_request(term_w, term_h)
+        # of the screen, ignoring posY. It paints nothing, so the QML wallpaper
+        # shows through. It is also what receives pointer events on the
+        # "wallpaper space" no terminal occupies -- the QML wallpaper behind
+        # never sees a click -- so a double-click there opens the menu. Every
+        # terminal's own tint and gate cover only that terminal's rect.
+        backdrop = Gtk.DrawingArea()
+        backdrop.set_size_request(mon_w, mon_h)
+        backdrop.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+        backdrop.connect("button-press-event", self._on_button_press)
+        fixed.put(backdrop, 0, 0)
 
         theme = resolve_theme(self.cfg)
-        opacity = min(1.0, max(0.0, float(self.cfg["bgOpacity"])))
         self._theme_bg = Gdk.RGBA(theme["bg"].red, theme["bg"].green, theme["bg"].blue, 1.0)
-        self._opacity = opacity
-        apply_terminal_colors(terminal, theme, opacity)
-
-        child_id = terminal.connect("child-exited", self._on_child_exited)
-        terminal.connect("button-press-event", self._on_button_press)
-        fixed.put(terminal, term_x, term_y)
-
-        # Transparent full-screen gate above the terminal. It is hidden by
-        # default (clickable terminal = on) and only shown when the user turns
-        # interaction off, at which point it swallows every pointer event.
-        gate = Gtk.EventBox()
-        gate.set_no_show_all(True)
-        gate.set_size_request(mon_w, mon_h)
-        gate.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.SCROLL_MASK)
-        gate.connect("button-press-event", self._on_gate_press)
-        gate.connect("scroll-event", self._on_gate_scroll)
-        fixed.put(gate, 0, 0)
-        self.gates = getattr(self, "gates", [])
-        self.gates.append(gate)
+        # List order is stacking order: each terminal's widgets go on top of
+        # the previous terminal's.
+        row = [self._build_slot(fixed, visual, monitor, geom, k, tcfg, theme)
+               for k, tcfg in enumerate(self.cfg["terminals"])]
 
         win.show_all()
-        self._apply_interactive()
         idx = len(self.windows)
         self.windows.append(win)
-        self.terminals.append(terminal)
+        self.backdrops.append(backdrop)
+        self.slots.append(row)
         self.monitors.append(monitor)
-        self._win_handler_ids.append((destroy_id, child_id))
-        self._terminal_rects = getattr(self, "_terminal_rects", [])
-        self._terminal_rects.append((term_x, term_y, term_w, term_h))
+        self._destroy_ids.append(destroy_id)
+        self._apply_interactive()
         # Record the surface size a fresh build negotiated so a later
         # reposition doesn't re-run the collapse trick on an already-correct
         # window (that would cause an avoidable flicker).
@@ -477,23 +897,77 @@ class TerminalWallpaper:
         if not getattr(self, "_screen_monitors_connected", False):
             win.get_screen().connect("monitors-changed", self._on_monitors_changed)
             self._screen_monitors_connected = True
-        self.spawn(terminal)
+        for slot in row:
+            self.spawn(slot.terminal)
 
-    def _draw_tint(self, widget, cr):
-        # Theme background at bgOpacity over the terminal's rect only. At
-        # opacity 1 the terminal is solid; at 0 it is fully clear. The rest of
-        # the full-screen surface stays transparent so the QML wallpaper
-        # behind shows through.
-        opacity = self._opacity
-        if opacity <= 0.0:
-            return True
-        rect = getattr(widget, "_rect", None)
-        if not rect:
+    def _build_slot(self, fixed, visual, monitor, geom, k, tcfg, theme):
+        """Create terminal k's tint, VTE and gate (bottom to top) in `fixed`."""
+        # Theme background at this terminal's bgOpacity over its rect only. At
+        # opacity 1 the terminal is solid; at 0 it is fully clear. Single flat
+        # fill -- no image, no scaling, no animation -- so there is nothing
+        # here that can crash the helper during a theme switch.
+        tint = Gtk.DrawingArea()
+        tint._opacity = tcfg["bgOpacity"]
+        tint.connect("draw", self._draw_tint)
+        tint.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+        tint.connect("button-press-event", self._on_button_press)
+        fixed.put(tint, 0, 0)
+
+        terminal = Vte.Terminal()
+        terminal.set_scrollback_lines(0)
+        terminal.set_mouse_autohide(True)
+        terminal.set_cursor_blink_mode(Vte.CursorBlinkMode.OFF)
+
+        if visual:
+            terminal.set_visual(visual)
+        # This VTE build never paints cells whose background is the default
+        # (regardless of clear-background or alpha), which is ideal here: empty
+        # AND erased cells stay see-through so the wallpaper behind shows
+        # through, and app erases can never leave an opaque slab. Only
+        # explicitly colored cells get painted by VTE.
+        terminal.set_clear_background(False)
+
+        font_key = (self.cfg["fontFamily"], int(tcfg["fontSize"]))
+        terminal.set_font(Pango.FontDescription("%s %d" % font_key))
+        apply_terminal_colors(terminal, theme, tcfg["bgOpacity"])
+        terminal._restart_source = 0     # pending autoRestart timer
+        terminal._restart_delay = 1.0    # its next backoff step, seconds
+        terminal._cursor_timer = 0       # the cursor enforcer's slow beat
+
+        # Transparent gate above the terminal, covering only its rect. It is
+        # hidden by default (clickable terminal = on) and only shown when the
+        # user turns interaction off, at which point it swallows every pointer
+        # event.
+        gate = Gtk.EventBox()
+        gate.set_no_show_all(True)
+        gate.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.SCROLL_MASK)
+        gate.connect("button-press-event", self._on_gate_press)
+        gate.connect("scroll-event", self._on_gate_scroll)
+
+        slot = Slot(k, monitor, terminal, tint, gate)
+        slot.font_key = font_key
+        slot.child_id = terminal.connect("child-exited", self._on_child_exited)
+        terminal.connect("button-press-event", self._on_button_press)
+        fixed.put(terminal, 0, 0)
+        fixed.put(gate, 0, 0)
+        self._slot_of[terminal] = slot
+
+        base, rect, key = self._layout_slot(slot, fixed, geom, tcfg)
+        self._center_init(terminal, base, rect, key)
+        self._center_place(terminal)
+        terminal.connect("contents-changed", self._on_contents_changed)
+        return slot
+
+    def _draw_tint(self, tint, cr):
+        # The tint widget is exactly its terminal's rect: fill it with the
+        # theme background at that terminal's bgOpacity. The rest of the
+        # full-screen surface stays transparent so the QML wallpaper behind
+        # shows through.
+        if tint._opacity <= 0.0:
             return True
         bg = self._theme_bg
-        cr.set_source_rgba(bg.red, bg.green, bg.blue, opacity)
-        cr.rectangle(rect[0], rect[1], rect[2], rect[3])
-        cr.fill()
+        cr.set_source_rgba(bg.red, bg.green, bg.blue, tint._opacity)
+        cr.paint()
         return True
 
     # --------------------------------------------- desktop-bar avoidance
@@ -507,7 +981,7 @@ class TerminalWallpaper:
         """Return [(x, y, w, h), ...] for every omarchy-bar layer surface."""
         try:
             out = subprocess.check_output(
-                ["hyprctl", "layers", "-j"], timeout=2)
+                ["hyprctl", "layers", "-j"], timeout=2, stderr=subprocess.DEVNULL)
             data = json.loads(out)
         except Exception as exc:
             self._dbg("query_bar_layers failed: %r" % exc)
@@ -565,17 +1039,10 @@ class TerminalWallpaper:
         GDK model id appearing in the connector name or description."""
         model = (monitor.get_model() or "").strip()
         try:
-            out = subprocess.check_output(["hyprctl", "monitors", "-j"], timeout=2)
+            out = subprocess.check_output(["hyprctl", "monitors", "-j"], timeout=2,
+                                          stderr=subprocess.DEVNULL)
             entries = json.loads(out)
-            pick = None
-            for m in entries:
-                name = m.get("name") or ""
-                desc = m.get("description") or ""
-                if not model or model in name or model in desc:
-                    pick = m
-                    break
-            if pick is None and len(entries) == 1:
-                pick = entries[0]
+            pick = match_hypr_monitor(entries, model)
             if pick is not None:
                 s = max(0.001, float(pick.get("scale") or 1))
                 rect = Gdk.Rectangle()
@@ -589,7 +1056,7 @@ class TerminalWallpaper:
         g = monitor.get_geometry()
         return Gdk.Rectangle(g.x, g.y, g.width, g.height), False
 
-    def _compute_geometry(self, monitor, geom=None):
+    def _compute_geometry(self, monitor, tcfg, geom=None):
         """(full_w, full_h, term_x, term_y, term_w, term_h). full_* is the whole
         monitor (the wallpaper surface renders behind the bar); the terminal
         rect avoids the bar on whichever axes it occupies -- a top/bottom bar
@@ -601,10 +1068,10 @@ class TerminalWallpaper:
         top_in, bot_in, left_in, right_in = self._bar_insets_for(geom)
         eff_h = max(1, full_h - top_in - bot_in)
         eff_w = max(1, full_w - left_in - right_in)
-        tw = max(1, int(round(eff_w * self.cfg["sizeX"] / 100.0)))
-        th = max(1, int(round(eff_h * self.cfg["sizeY"] / 100.0)))
-        tx = int(round(left_in + eff_w * self.cfg["posX"] / 100.0))
-        ty = int(round(top_in + eff_h * self.cfg["posY"] / 100.0))
+        tw = max(1, int(round(eff_w * tcfg["sizeX"] / 100.0)))
+        th = max(1, int(round(eff_h * tcfg["sizeY"] / 100.0)))
+        tx = int(round(left_in + eff_w * tcfg["posX"] / 100.0))
+        ty = int(round(top_in + eff_h * tcfg["posY"] / 100.0))
         return full_w, full_h, tx, ty, tw, th
 
     def _cell_aligned_rect(self, tx, ty, tw, th, top_in, bot_in, left_in, right_in,
@@ -687,18 +1154,21 @@ class TerminalWallpaper:
     def _rebuild_monitor(self, idx):
         mon = self.monitors[idx]
         win = self.windows[idx]
-        terminal = self.terminals[idx]
-        destroy_id, child_id = self._win_handler_ids[idx]
-        win.disconnect(destroy_id)
-        terminal.disconnect(child_id)
-        self.child_pids.pop(terminal, None)
+        win.disconnect(self._destroy_ids[idx])
+        for slot in self.slots[idx]:
+            terminal = slot.terminal
+            terminal.disconnect(slot.child_id)
+            self._cancel_restart(terminal)
+            self._resume_terminal(terminal)
+            self.child_pids.pop(terminal, None)
+            del self._slot_of[terminal]
         self._rebuilding = True
         try:
             win.destroy()
         finally:
             self._rebuilding = False
-        for lst in (self.windows, self.terminals, self.tints, self.monitors,
-                    self._terminal_rects, self._win_handler_ids, self.gates):
+        for lst in (self.windows, self.backdrops, self.slots, self.monitors,
+                    self._destroy_ids):
             del lst[idx]
         self.build_monitor(mon)
 
@@ -715,32 +1185,44 @@ class TerminalWallpaper:
         if not getattr(self, "_last_geom_ok", True):
             GLib.timeout_add(1500, self._reposition_all)
 
+    def _layout_slot(self, slot, fixed, geom, tcfg):
+        """Size and place one terminal's tint and gate for monitor geometry
+        `geom`. Returns (base, rect, key): the VTE widget's unshifted top-left,
+        the rect (x, y, w, h) it centres in, and a key that changes when either
+        does. The VTE widget itself is moved by the centring code."""
+        mw, mh, tx, ty, tw, th = self._compute_geometry(slot.monitor, tcfg, geom)
+        t, b, l, r = self._bar_insets_for(geom)
+        terminal = slot.terminal
+        cell_w = terminal.get_char_width() or 0
+        cell_h = terminal.get_char_height() or 0
+        term_x, term_y, term_w, term_h = self._cell_aligned_rect(
+            tx, ty, tw, th, t, b, l, r, cell_w, cell_h)
+        self._dbg("layout k=%d geom=%dx%d insets=T%d B%d L%d R%d cell=%dx%d tx=%d ty=%d tw=%d th=%d -> term=%dx%d at(%d,%d)"
+                  % (slot.k, mw, mh, t, b, l, r, cell_w, cell_h, tx, ty, tw, th, term_w, term_h, term_x, term_y))
+        for widget in (slot.tint, slot.gate):
+            widget.set_size_request(tw, th)
+            fixed.move(widget, tx, ty)
+        terminal.set_size_request(term_w, term_h)
+        slot.rect = (tx, ty, tw, th)
+        return ((term_x, term_y), (tx, ty, tw, th),
+                (term_x, term_y, term_w, term_h, tx, ty, tw, th))
+
     def _reposition(self, i):
-        """Recompute terminal geometry for monitor i from its CURRENT geometry
-        (logical pixels, which already account for scale) and apply it in
-        place: full-screen tint, terminal size + position with insets, tint
-        painted rect. The terminal's vertical axis avoids the desktop bar; the
-        full-screen surface stays behind it. No VTE respawn, no layer-surface
-        teardown."""
+        """Recompute every terminal's geometry on monitor i from its CURRENT
+        geometry (logical pixels, which already account for scale) and apply
+        it in place: full-screen backdrop, each terminal's size + position with
+        insets, tint and gate rects. A terminal's vertical axis avoids the
+        desktop bar; the full-screen surface stays behind it. No VTE respawn,
+        no layer-surface teardown."""
         if i >= len(self.windows) or i >= len(self.monitors):
             return
         win = self.windows[i]
-        terminal = self.terminals[i]
-        tint = self.tints[i]
         fixed = win.get_child()
-        mon = self.monitors[i]
-        geom, geom_ok = self._logical_geometry(mon)
+        geom, geom_ok = self._logical_geometry(self.monitors[i])
         self._last_geom_ok = geom_ok
-        mw, mh, tx, ty, tw, th = self._compute_geometry(mon, geom)
-        t, b, l, r = self._bar_insets_for(geom)
-        cell_w = getattr(self, "_cell_w", 0) or terminal.get_char_width() or 0
-        cell_h = getattr(self, "_cell_h", 0) or terminal.get_char_height() or 0
-        term_x, term_y, term_w, term_h = self._cell_aligned_rect(
-            tx, ty, tw, th, t, b, l, r, cell_w, cell_h)
-        self._dbg("reposition i=%d geom=%dx%d insets=T%d B%d L%d R%d cell=%dx%d tx=%d ty=%d tw=%d th=%d -> term=%dx%d at(%d,%d)"
-                  % (i, mw, mh, t, b, l, r, cell_w, cell_h, tx, ty, tw, th, term_w, term_h, term_x, term_y))
+        mw, mh = geom.width, geom.height
         # Update the content size requests FIRST: the window's minimum size
-        # comes from its children, so if the tint still requests the old
+        # comes from its children, so if the backdrop still requests the old
         # (larger) size the window can never shrink. Then renegotiate the
         # layer surface: gtk-layer-shell locks the window allocation to the
         # compositor's configured surface size, so a plain set_size_request or
@@ -751,86 +1233,191 @@ class TerminalWallpaper:
         # override the request on those axes -- we only anchor the bottom, so
         # the height comes from the request while left+right force the width
         # to the monitor.
-        tint.set_size_request(mw, mh)
-        tint._rect = (tx, ty, tw, th)
-        terminal.set_size_request(term_w, term_h)
-        sizes = getattr(self, "_surface_sizes", {})
+        self.backdrops[i].set_size_request(mw, mh)
+        fixed.set_monitor_size(mw, mh)
+        tcfgs = self.cfg["terminals"]
+        placed = [(slot,) + self._layout_slot(slot, fixed, geom, tcfgs[slot.k])
+                  for slot in self.slots[i]]
+        sizes = self._surface_sizes
         if sizes.get(i) != (mw, mh):
             win.set_size_request(1, 1)
             win.resize(1, 1)
             win.set_size_request(mw, mh)
             win.resize(1, 1)
             sizes[i] = (mw, mh)
-            self._surface_sizes = sizes
-        if fixed is not None:
-            fixed.move(terminal, term_x, term_y)
-        tint.queue_draw()
-        self._terminal_rects[i] = (tx, ty, tw, th)
+        for slot, base, rect, key in placed:
+            terminal = slot.terminal
+            terminal._center_base = base
+            terminal._center_rect = rect
+            # Keep the offset through bar/scale changes: re-derive it from the
+            # box already measured, against the new geometry; a changed grid or
+            # rect measures afresh.
+            self._center_apply(terminal, place=False)
+            if key != terminal._center_geom:
+                self._center_begin(terminal)
+            terminal._center_geom = key
+            self._center_place(terminal)
+            slot.tint.queue_draw()
 
     # -------------------------------------------------- live re-apply (SIGHUP)
     def reload(self, *args):
         """Re-read settings + theme and apply in place. SIGHUP is sent by the
         plugin whenever the shell's Color singleton changes (the same event
         stock's UI reacts to) or when the settings file changes. The layer
-        surface is never torn down -- that is the black flash -- so a changed
-        command/font is the only thing that respawns the VTE child."""
+        surface is never torn down -- that is the black flash -- unless the
+        number of terminals changed; otherwise only a terminal whose command,
+        font, size or runId changed respawns its VTE child."""
         self._dbg("reload entry")
         try:
-            fresh = load_config(self.cfg_path)
+            fresh = load_config(self.cfg_path, strict=True)
         except Exception as exc:
             print("term-bg: config re-read failed: %s" % exc, file=sys.stderr)
             return
         old = self.cfg
-        self.cfg = fresh
-
-        theme = resolve_theme(fresh)
-        opacity = min(1.0, max(0.0, float(fresh["bgOpacity"])))
-        self._theme_bg = Gdk.RGBA(theme["bg"].red, theme["bg"].green, theme["bg"].blue, 1.0)
-        self._opacity = opacity
-
-        # The bar height tracks the theme/font; re-query before repositioning so
-        # the terminal stays clear of it after a theme switch.
-        self._bar_cache = self._query_bar_layers()
-
-        # Geometry (size/position/insets, full-screen surface) is shared with
-        # the scale-change path: reposition each monitor in place, then apply
-        # theme + font over the top.
-        for i in range(len(self.windows)):
-            self._reposition(i)
-            terminal = self.terminals[i]
-            apply_terminal_colors(terminal, theme, opacity)
-            terminal.set_font(Pango.FontDescription(
-                "%s %d" % (fresh["fontFamily"], int(fresh["fontSize"]))))
-            self.tints[i].queue_draw()
-        self._apply_interactive()
-
-        # A changed command, font family, font size, OR terminal size needs a
-        # fresh VTE child. A live set_font() (no respawn) reflows the existing
-        # buffer but leaves a stale scroll offset from the old cell size, so the
-        # top of the output stays scrolled off ("stuck at the top, cut off") --
-        # most visible after a max->min size swing. Respawning re-runs the
-        # command against a reset terminal, regenerating the output at the new
-        # size with a clean viewport. The same applies to a size change: a
-        # one-shot command (fastfetch) prints once at spawn size and will not
-        # re-fit a larger surface, so a preset/size change re-runs it. Position
-        # (posX/posY) is intentionally excluded -- moving the terminal never
-        # needs a re-render. Everything else (colors, opacity, geometry, cursor)
-        # is already applied above and never respawns.
-        if str(fresh.get("debug")) != str(old.get("debug")):
+        if fresh["debug"] != old["debug"]:
             # --debug is fixed at process spawn, so a toggle needs a fresh
             # process: exit and let omarchy-shell relaunch us with the flag.
+            self._resume_all()  # os._exit skips run()'s cleanup
             os._exit(0)
-        if any(str(fresh.get(k)) != str(old.get(k))
-               for k in ("command", "fontFamily", "fontSize", "sizeX", "sizeY")):
-            for terminal in self.terminals:
-                pid = self.child_pids.get(terminal)
-                if pid:
-                    try:
-                        os.kill(pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                terminal.reset(True, True)
-                self.spawn(terminal)
+        respawn = terminals_to_respawn(old, fresh)
+        self.cfg = fresh
+        if respawn is None:
+            # Terminals were added or removed: every monitor needs its widget
+            # stack rebuilt, which is the scale-change path.
+            self._rebuild_all()
+            return
+
+        theme = resolve_theme(fresh)
+        self._theme_bg = Gdk.RGBA(theme["bg"].red, theme["bg"].green, theme["bg"].blue, 1.0)
+
+        # The bar height tracks the theme/font; re-query before repositioning so
+        # the terminals stay clear of it after a theme switch.
+        self._bar_cache = self._query_bar_layers()
+
+        # Theme + font go on first: the cell size they set is what the
+        # geometry shared with the scale-change path rounds each terminal to.
+        for i, row in enumerate(self.slots):
+            for slot in row:
+                tcfg = fresh["terminals"][slot.k]
+                terminal = slot.terminal
+                apply_terminal_colors(terminal, theme, tcfg["bgOpacity"])
+                slot.tint._opacity = tcfg["bgOpacity"]
+                font_key = (fresh["fontFamily"], int(tcfg["fontSize"]))
+                if font_key != slot.font_key:
+                    terminal.set_font(Pango.FontDescription("%s %d" % font_key))
+                    slot.font_key = font_key
+            self._reposition(i)
+        self._apply_interactive()
+        # Pause when covered may have been switched.
+        self._schedule_pause_recompute()
+
+        for row in self.slots:
+            for slot in row:
+                if slot.k in respawn:
+                    self._restart_terminal(slot.terminal)
+
+    # ---------------------------------------------------- centre the output
+    def _center_init(self, terminal, base, rect, geom):
+        terminal._center_base = base      # unshifted widget top-left (px)
+        terminal._center_rect = rect      # tint rect (x, y, w, h) to centre in
+        terminal._center_geom = geom
+        terminal._center_box = None       # union of boxes since spawn / resize
+        terminal._center_off = (0, 0)
+        terminal._center_src = 0          # pending throttle timer
+
+    def _center_place(self, terminal):
+        fixed = terminal.get_parent()
+        if fixed is None:
+            return
+        bx, by = terminal._center_base
+        dx, dy = terminal._center_off
+        fixed.move(terminal, bx + dx, by + dy)
+
+    def _center_begin(self, terminal):
+        """Forget the old box and measure again."""
+        terminal._center_box = None
+        self._center_schedule(terminal)
+
+    def _center_clear(self, terminal):
+        """Zero the offset (the screen was just reset)."""
+        terminal._center_box = None
+        if terminal._center_off != (0, 0):
+            terminal._center_off = (0, 0)
+            self._center_place(terminal)
+
+    def _center_schedule(self, terminal):
+        if terminal._center_src:
+            return
+        terminal._center_src = GLib.timeout_add(
+            CENTER_THROTTLE_MS, self._center_measure, terminal)
+
+    def _on_contents_changed(self, terminal):
+        # A box that already fills the grid cannot grow, so stop measuring.
+        box = terminal._center_box
+        if (box is not None and box[0] == 0 and box[1] == 0
+                and box[2] >= terminal.get_column_count() - 1
+                and box[3] >= terminal.get_row_count() - 1):
+            return
+        self._center_schedule(terminal)
+
+    def _center_measure(self, terminal):
+        terminal._center_src = 0
+        if terminal not in self._slot_of:
+            return GLib.SOURCE_REMOVE
+        try:
+            box = self._measure_box(terminal)
+        except Exception as exc:
+            self._dbg("center measure failed: %r" % exc)
+            return GLib.SOURCE_REMOVE
+        if box is not None:
+            terminal._center_box = union_box(terminal._center_box, box)
+            self._center_apply(terminal)
+        return GLib.SOURCE_REMOVE
+
+    def _center_apply(self, terminal, place=True):
+        box = terminal._center_box
+        if box is None:
+            return
+        cw = terminal.get_char_width()
+        ch = terminal.get_char_height()
+        if not cw or not ch:
+            return
+        off = center_offset(box, (cw, ch), terminal._center_base, terminal._center_rect)
+        if off != terminal._center_off:
+            self._dbg("center box=%r cell=%dx%d off=%r" % (box, cw, ch, off))
+            terminal._center_off = off
+            if place:
+                self._center_place(terminal)
+
+    def _measure_box(self, terminal):
+        """Bounding box of what is currently drawn on the visible screen."""
+        cols = terminal.get_column_count()
+        rows = terminal.get_row_count()
+        # get_text_format returns exactly the visible rows. (The vadjustment
+        # cannot be used to find them: with scrollback_lines=0 it never
+        # updates.)
+        text = terminal.get_text_format(Vte.Format.TEXT) or ""
+        lines = split_screen_rows(text, cols)[:rows]
+        box = text_box(lines, None)
+        if box is None:
+            return None
+        # The cursor row is an absolute buffer row but the screen's first
+        # absolute row is unknown, so find it: the window of `rows` buffer rows
+        # ending at or after the cursor whose text equals the visible text.
+        _col, cur = terminal.get_cursor_position()
+        cache = {}
+
+        def buffer_row(r):
+            if r not in cache:
+                got = terminal.get_text_range_format(Vte.Format.TEXT, r, 0, r, cols - 1)[0]
+                cache[r] = (got or "").rstrip()
+            return cache[r]
+
+        want = [ln.rstrip() for ln in lines]
+        for top in range(cur, max(-1, cur - rows), -1):
+            if all(buffer_row(top + j) == want[j] for j in range(len(want))):
+                return text_box(lines, cur - top)
+        return box
 
     # -------------------------------------------------------------- cursor
     def _start_cursor_enforcer(self, terminal):
@@ -848,10 +1435,14 @@ class TerminalWallpaper:
             return False
 
         GLib.timeout_add(400, feed_once)
+        if terminal._cursor_timer:
+            return  # the slow beat already runs; a respawn must not stack another
+
         # Re-assert on a slow beat, consulting the LIVE config so the toggle
         # applies without any restart.
         def keep_hidden():
-            if not terminal.get_has_window():
+            if terminal not in self._slot_of or not terminal.get_has_window():
+                terminal._cursor_timer = 0
                 return False
             vis = bool(self.cfg["cursorVisible"])
             cur = b"\x1b[?25h" if vis else b"\x1b[?25l"
@@ -860,12 +1451,11 @@ class TerminalWallpaper:
                 terminal._last_cursor_seq = cur
             return True
 
-        GLib.timeout_add_seconds(2, keep_hidden)
+        terminal._cursor_timer = GLib.timeout_add_seconds(2, keep_hidden)
 
     # -------------------------------------------------------------- spawn
     def spawn(self, terminal):
-        self.restart_source = None
-        argv = ["bash", "-lc", self.cfg["command"]]
+        argv = ["bash", "-lc", self.cfg["terminals"][self._slot_of[terminal].k]["command"]]
         try:
             ok, pid = terminal.spawn_sync(
                 Vte.PtyFlags.DEFAULT,
@@ -878,77 +1468,128 @@ class TerminalWallpaper:
             )
             if ok and pid:
                 self.child_pids[terminal] = pid
+                # A fresh child runs; re-evaluate shortly in case it is already hidden.
+                self._paused.pop(terminal, None)
+                self._schedule_pause_recompute()
                 self._start_cursor_enforcer(terminal)
+                self._center_begin(terminal)
             elif ok:
                 print("term-bg: spawn returned no pid", file=sys.stderr)
         except GLib.Error as exc:
             print("term-bg: spawn failed: %s" % exc, file=sys.stderr)
 
-    def _on_child_exited(self, terminal, _status):
-        if getattr(self, "_rebuilding", False):
+    def _restart_terminal(self, terminal):
+        """Kill this terminal's child and run its command again on a cleared
+        screen. The other terminals are untouched."""
+        self._cancel_restart(terminal)
+        self._resume_terminal(terminal)  # SIGKILL works on a stopped child too; this lets its descendants see the hangup
+        self._kill_child(terminal)
+        terminal.reset(True, True)
+        self._center_clear(terminal)  # screen is blank again; the new output is re-measured
+        self.spawn(terminal)
+
+    def _kill_child(self, terminal):
+        """SIGKILL the terminal child's whole process group, so whatever the
+        command backgrounded dies with it (killing only the bash pid leaves
+        children that ignore SIGHUP running, and the respawn would stack a
+        second copy). Same guard as _signal_group: never our own group."""
+        pid = self.child_pids.get(terminal)
+        if not pid:
             return
-        if terminal not in self.terminals:
+        try:
+            pgid = os.getpgid(pid)
+            if pgid != os.getpgrp():
+                os.killpg(pgid, signal.SIGKILL)
+                return
+        except ProcessLookupError:
+            return
+        except OSError as exc:
+            self._dbg("kill_child group %s failed: %r" % (pid, exc))
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    def _cancel_restart(self, terminal):
+        if terminal._restart_source:
+            GLib.source_remove(terminal._restart_source)
+            terminal._restart_source = 0
+
+    def _on_child_exited(self, terminal, _status):
+        if self._rebuilding:
+            return
+        if terminal not in self._slot_of:
             return
         self.child_pids.pop(terminal, None)
+        self._paused.pop(terminal, None)
         if not self.cfg["autoRestart"]:
             return
-        if self.restart_source is not None:
+        if terminal._restart_source:
             return
-        delay_ms = int(min(30.0, self.restart_delay) * 1000)
-        self.restart_delay = min(30.0, self.restart_delay * 1.5)
-        self.restart_source = GLib.timeout_add(delay_ms, self._respawn)
+        # Backoff is per terminal: one crash-looping command must not slow
+        # down (or respawn) the others.
+        delay_ms = int(min(30.0, terminal._restart_delay) * 1000)
+        terminal._restart_delay = min(30.0, terminal._restart_delay * 1.5)
+        terminal._restart_source = GLib.timeout_add(delay_ms, self._respawn, terminal)
 
-    def _respawn(self):
-        self.restart_source = None
-        for terminal in self.terminals:
+    def _respawn(self, terminal):
+        terminal._restart_source = 0
+        if terminal in self._slot_of:
             self.spawn(terminal)
         return GLib.SOURCE_REMOVE
 
-    def _on_button_press(self, _terminal, event):
-        # Double-click on the wallpaper opens the config menu. Single clicks
-        # fall through to the terminal (e.g. clicking around a TUI).
+    def _on_button_press(self, widget, event):
+        # Double-click on a terminal, its tint or the bare wallpaper opens the
+        # config menu. Single clicks fall through to the terminal (e.g.
+        # clicking around a TUI); the QML wallpaper's MouseArea never fires
+        # because the full-screen transparent surface sits above it.
         if event.type == Gdk.EventType.DOUBLE_BUTTON_PRESS and event.button == 1:
-            self.open_menu()
+            self._open_menu_at(widget, event)
             return True
         return False
 
-    def _on_tint_press(self, _tint, event):
-        # Double-click on the terminal-free wallpaper area opens the config
-        # menu too. The QML wallpaper's MouseArea never fires because this
-        # full-screen transparent surface sits above it and eats every click.
-        if event.type == Gdk.EventType.DOUBLE_BUTTON_PRESS and event.button == 1:
-            self.open_menu()
-            return True
-        return False
-
-    def _on_gate_press(self, _gate, event):
-        # When 'clickable terminal' is off this full-screen gate sits above the
-        # terminal and swallows every pointer event so a TUI like btop can't be
-        # poked. Single clicks do nothing; double-clicks still open the menu.
-        if event.type == Gdk.EventType.DOUBLE_BUTTON_PRESS and event.button == 1:
-            self.open_menu()
+    def _on_gate_press(self, gate, event):
+        # When 'clickable terminal' is off this gate sits above its terminal
+        # and swallows every pointer event so a TUI like btop can't be poked.
+        # Single clicks do nothing; double-clicks still open the menu.
+        self._on_button_press(gate, event)
         return True
 
     def _on_gate_scroll(self, _gate, _event):
         return True
 
-    def _apply_interactive(self):
-        """Honor the 'clickable terminal' setting. When off, a transparent
-        full-screen EventBox above the terminal swallows clicks/scroll (no TUI
-        interaction), while the double-click menu still opens. When on, the
-        gate is hidden and the terminal receives clicks as usual. The
-        compositor already denies keyboard focus (KeyboardMode.NONE), so this
-        fully deactivates the terminal."""
-        on = self.cfg.get("interactive", False)
-        for gate in getattr(self, "gates", []):
-            gate.set_visible(not on)
-        self._dbg("interactive=%s gates=%d" % (on, len(getattr(self, "gates", []))))
+    def _open_menu_at(self, widget, event):
+        """Open the menu on the tab of the topmost terminal under the click.
+        Which widget got the event does not decide it: a terminal's blank
+        cells reach past its rect when centring shifts it, and the gate and
+        tint of a lower terminal sit under the upper ones. The click's
+        position in the monitor's coordinates against the rects does."""
+        fixed = widget.get_parent()
+        i = self.windows.index(widget.get_toplevel())
+        pos = widget.translate_coordinates(fixed, int(event.x), int(event.y))
+        k = terminal_at([s.rect for s in self.slots[i]], *pos) if pos else None
+        self.open_menu(k)
 
-    def open_menu(self):
-        import subprocess
+    def _apply_interactive(self):
+        """Honor each terminal's 'clickable terminal' setting. When off, a
+        transparent EventBox above the terminal, covering its rect, swallows
+        clicks/scroll (no TUI interaction), while the double-click menu still
+        opens. When on, the gate is hidden and the terminal receives clicks as
+        usual. The compositor already denies keyboard focus
+        (KeyboardMode.NONE), so this fully deactivates the terminal."""
+        tcfgs = self.cfg["terminals"]
+        for row in self.slots:
+            for slot in row:
+                slot.gate.set_visible(not tcfgs[slot.k]["interactive"])
+        self._dbg("interactive=%s" % [t["interactive"] for t in tcfgs])
+
+    def open_menu(self, k=None):
+        """Open the settings menu, on terminal k's tab (None: wherever it was)."""
+        argv = ["omarchy-shell", "-q", "terminal-wallpaper"]
+        argv += ["open"] if k is None else ["openTerminal", str(k)]
         try:
             subprocess.Popen(
-                ["omarchy-shell", "-q", "terminal-wallpaper", "open"],
+                argv,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
@@ -960,9 +1601,12 @@ class TerminalWallpaper:
         spawns this script as a child Process, but when quickshell itself is
         killed/restarted the child is orphaned instead of terminated -- and
         the fresh shell then spawns a second helper, leaving two full-screen
-        VTE surfaces stacked (double text). Scan /proc for any other
-        term-bg.py process and SIGTERM it before we create our own surfaces."""
+        VTE surfaces stacked (double text). Scan /proc for another helper
+        and SIGTERM it before we create our own surfaces. A match is a python
+        interpreter running exactly this script, owned by us: an editor or
+        pager with a file called term-bg.py open is never touched."""
         me = os.getpid()
+        uid = os.getuid()
         killed = []
         for entry in os.listdir("/proc"):
             if not entry.isdigit():
@@ -971,19 +1615,22 @@ class TerminalWallpaper:
             if pid == me:
                 continue
             try:
+                if os.stat("/proc/%d" % pid).st_uid != uid:
+                    continue
                 with open("/proc/%d/cmdline" % pid, "rb") as fh:
-                    parts = fh.read().decode("utf-8", "replace").split("\0")
+                    parts = [os.fsdecode(p) for p in fh.read().split(b"\0")]
+                cwd = os.readlink("/proc/%d/cwd" % pid)
             except Exception:
                 continue  # vanished or not ours to read
-            if any(p.endswith("term-bg.py") for p in parts):
-                try:
-                    os.kill(pid, signal.SIGTERM)
-                    killed.append(pid)
-                except Exception:
-                    pass
+            if not is_helper_cmdline(parts, cwd):
+                continue
+            try:
+                os.kill(pid, signal.SIGTERM)
+                killed.append(pid)
+            except Exception:
+                pass
         if killed:
             self._dbg("killed stale helper instances: %s" % killed)
-            import time
             time.sleep(0.3)  # let them exit before our layer surfaces map
 
     def run(self):
@@ -1001,13 +1648,26 @@ class TerminalWallpaper:
         GLibUnix.signal_add(
             GLib.PRIORITY_DEFAULT, signal.SIGHUP, self._on_sighup
         )
+        # Lock state from the plugin (see the SIG_IGN guard at the top of the
+        # file for why the handlers only exist from here on).
+        GLibUnix.signal_add(
+            GLib.PRIORITY_DEFAULT, signal.SIGUSR1, self._on_sigusr1
+        )
+        GLibUnix.signal_add(
+            GLib.PRIORITY_DEFAULT, signal.SIGUSR2, self._on_sigusr2
+        )
+        self._connect_events()
         # Bar position/size changes (e.g. moving the bar from top to left)
         # don't fire any GdkMonitor or shell signal we can hook, so poll
         # `hyprctl layers` at a low frequency and reposition only when the bar
         # geometry actually changed. A single subprocess every 2s; the
         # comparison short-circuits the reposition when nothing moved.
         GLib.timeout_add_seconds(2, self._bar_watchdog_tick)
-        Gtk.main()
+        try:
+            Gtk.main()
+        finally:
+            # Never leave the wallpaper's children stopped behind us.
+            self._resume_all()
 
     def _on_sighup(self):
         self._dbg("SIGHUP received")
@@ -1021,7 +1681,221 @@ class TerminalWallpaper:
             self._bar_cache = fresh
             for i in range(len(self.windows)):
                 self._reposition(i)
+        self._recompute_pause()  # floating-window drags emit no Hyprland event
         return True
+
+    # ------------------------------------------------------ pause when hidden
+    def _signal_group(self, terminal, sig):
+        """Signal the terminal child's process group (VTE children are session
+        leaders, so pgid == pid; read it back anyway and never touch our own
+        group). True when the signal was sent."""
+        pid = self.child_pids.get(terminal)
+        if not pid:
+            return False
+        try:
+            pgid = os.getpgid(pid)
+            if pgid == os.getpgrp():
+                return False
+            os.killpg(pgid, sig)
+            return True
+        except ProcessLookupError:
+            return False
+        except OSError as exc:
+            self._dbg("signal_group %s failed: %r" % (sig, exc))
+            return False
+
+    def _apply_pause(self, slot, reason):
+        """Move one terminal to `reason` (None = run). Signals only on a
+        paused<->running transition."""
+        terminal = slot.terminal
+        was = self._paused.get(terminal)
+        if reason == was:
+            return
+        if (reason is None) == (was is None):
+            self._paused[terminal] = reason  # still paused, different cause
+            return
+        where = "%s k=%d" % (slot.monitor.get_model(), slot.k)
+        if reason is not None:
+            if self._signal_group(terminal, signal.SIGSTOP):
+                self._paused[terminal] = reason
+                self._dbg("pause %s: %s" % (where, reason))
+        else:
+            self._signal_group(terminal, signal.SIGCONT)
+            self._paused.pop(terminal, None)
+            self._dbg("resume %s (was: %s)" % (where, was))
+            # A one-shot command frozen mid-print finishes now, after its
+            # settle window closed; measure again or the box stays partial
+            # (full width, short height: centred across, not down).
+            self._center_begin(terminal)
+
+    def _resume_terminal(self, terminal):
+        if self._paused.pop(terminal, None) is not None:
+            self._signal_group(terminal, signal.SIGCONT)
+
+    def _resume_all(self):
+        for terminal in list(self._paused):
+            self._resume_terminal(terminal)
+
+    def _pause_reason_for(self, slot, mons, clients):
+        model = (slot.monitor.get_model() or "").strip()
+        mon = match_hypr_monitor(mons, model)
+        if mon is None:
+            return None
+        if not mon.get("dpmsStatus", True):
+            return "monitor DPMS off"
+        tx, ty, tw, th = slot.rect
+        rect = (int(mon.get("x", 0)) + tx, int(mon.get("y", 0)) + ty, tw, th)
+        return cover_reason(mon, clients, rect)
+
+    def _recompute_pause(self):
+        slots = [slot for row in self.slots for slot in row]
+        n = len(slots)
+        if n == 0:
+            return
+        reasons = None
+        if not self.cfg["pauseWhenCovered"]:
+            reasons = [None] * n  # the user wants it running even when hidden
+        elif self._locked:
+            reasons = [LOCKED_REASON] * n
+        else:
+            try:
+                mons = hypr_request("j/monitors")
+                clients = hypr_request("j/clients")
+                reasons = [self._pause_reason_for(s, mons, clients) for s in slots]
+            except Exception as exc:  # IPC down or unexpected JSON shape
+                self._dbg("pause recompute failed: %r" % exc)
+        if reasons is None:
+            # Leave states as they are -- except a lock pause, which must not
+            # outlive the unlock just because Hyprland did not answer.
+            reasons = []
+            for s in slots:
+                cur = self._paused.get(s.terminal)
+                reasons.append(None if cur == LOCKED_REASON else cur)
+        for slot, reason in zip(slots, reasons):
+            self._apply_pause(slot, reason)
+
+    def _schedule_pause_recompute(self):
+        # Window events arrive in bursts (a workspace switch emits several);
+        # coalesce them into one query pass.
+        if self._pause_source is None:
+            self._pause_source = GLib.timeout_add(PAUSE_DEBOUNCE_MS, self._on_pause_timer)
+
+    def _on_pause_timer(self):
+        self._pause_source = None
+        self._recompute_pause()
+        return GLib.SOURCE_REMOVE
+
+    def _on_sigusr1(self):
+        self._dbg("SIGUSR1: session locked")
+        self._locked = True
+        self._recompute_pause()
+        return GLib.SOURCE_CONTINUE
+
+    def _on_sigusr2(self):
+        self._dbg("SIGUSR2: session unlocked")
+        self._locked = False
+        self._recompute_pause()
+        return GLib.SOURCE_CONTINUE
+
+    # --------------------------------------------------- Hyprland event socket
+    def _connect_events(self):
+        self._ev_retry_source = None
+        path = _hypr_socket_path(".socket2.sock")
+        if path is None:
+            self._dbg("no Hyprland instance in the environment; pause/restack events off")
+            return GLib.SOURCE_REMOVE
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.connect(path)
+            sock.setblocking(False)
+        except OSError as exc:
+            sock.close()
+            self._dbg("event socket connect failed: %r" % exc)
+            self._schedule_event_reconnect()
+            return GLib.SOURCE_REMOVE
+        self._ev_sock = sock
+        self._ev_buf = b""
+        self._ev_backoff = 1
+        GLib.io_add_watch(sock.fileno(), GLib.PRIORITY_DEFAULT,
+                          GLib.IO_IN | GLib.IO_ERR | GLib.IO_HUP, self._on_hypr_events)
+        # Events were not observed while disconnected.
+        self._schedule_pause_recompute()
+        return GLib.SOURCE_REMOVE
+
+    def _schedule_event_reconnect(self):
+        if self._ev_retry_source is not None:
+            return
+        delay = self._ev_backoff
+        self._ev_backoff = min(30, delay * 2)
+        self._ev_retry_source = GLib.timeout_add_seconds(delay, self._connect_events)
+
+    def _on_hypr_events(self, _fd, cond):
+        closed = bool(cond & (GLib.IO_ERR | GLib.IO_HUP))
+        if cond & GLib.IO_IN:
+            try:
+                while True:
+                    chunk = self._ev_sock.recv(65536)
+                    if not chunk:
+                        closed = True
+                        break
+                    self._feed_events(chunk)
+            except BlockingIOError:
+                pass  # drained
+            except OSError:
+                closed = True
+        if not closed:
+            return GLib.SOURCE_CONTINUE
+        self._dbg("event socket closed; reconnecting")
+        try:
+            self._ev_sock.close()
+        except OSError:
+            pass
+        self._ev_sock = None
+        self._schedule_event_reconnect()
+        return GLib.SOURCE_REMOVE
+
+    def _feed_events(self, chunk):
+        """Split the byte stream into `name>>data` lines; a read can end
+        mid-line, so the tail stays buffered for the next one."""
+        lines = (self._ev_buf + chunk).split(b"\n")
+        self._ev_buf = lines.pop()
+        if len(self._ev_buf) > 65536:
+            self._ev_buf = b""  # no real event is this long; resync on the next newline
+        for raw in lines:
+            name, _sep, data = raw.decode("utf-8", "replace").partition(">>")
+            self._handle_event(name, data)
+
+    def _handle_event(self, name, data):
+        if name.startswith(PAUSE_EVENT_PREFIXES):
+            self._schedule_pause_recompute()
+        elif name == "openlayer" and data == INTRO_COVER_NAMESPACE:
+            self._schedule_restack()
+
+    # ------------------------------------------- stay above the theme-intro cover
+    # The intro cover maps later on the same BOTTOM layer, so it stacks above
+    # us. Hyprland appends a layer surface to the end of the target layer's
+    # list when its layer changes (CLayerSurface::onCommit), and later entries
+    # render on top. So hop to BACKGROUND and back: the surface is never
+    # unmapped (that is the black flash) and re-enters BOTTOM last.
+    def _schedule_restack(self):
+        # Hop straight away: every millisecond before it is spent under the
+        # cover. A burst of events while a hop is under way is one hop.
+        if self._restack_source is None:
+            self._restack_down()
+
+    def _restack_down(self):
+        self._dbg("restack: intro cover mapped, hopping to BACKGROUND")
+        for win in self.windows:
+            GtkLayerShell.set_layer(win, GtkLayerShell.Layer.BACKGROUND)
+        self._restack_source = GLib.timeout_add(RESTACK_STEP_MS, self._restack_up)
+        return GLib.SOURCE_REMOVE
+
+    def _restack_up(self):
+        for win in self.windows:
+            GtkLayerShell.set_layer(win, GtkLayerShell.Layer.BOTTOM)
+        self._restack_source = None
+        self._dbg("restack: back on BOTTOM")
+        return GLib.SOURCE_REMOVE
 
     def _startup_recheck(self):
         """The helper can start before omarchy-bar has committed its layer
@@ -1036,7 +1910,24 @@ class TerminalWallpaper:
         return False
 
 
+def _die_with_parent():
+    """Never outlive the shell: the kernel sends us SIGTERM (which runs the
+    normal Gtk.main_quit cleanup) when the spawning process dies. If it
+    already died before the prctl took effect we were reparented, so exit
+    now. PR_SET_PDEATHSIG = 1."""
+    parent = os.getppid()
+    try:
+        import ctypes
+        if ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGTERM, 0, 0, 0) != 0:
+            raise OSError(ctypes.get_errno(), "prctl(PR_SET_PDEATHSIG) failed")
+    except (OSError, AttributeError) as exc:
+        print("term-bg: cannot set parent-death signal: %s" % exc, file=sys.stderr)
+    if parent == 1 or os.getppid() != parent:
+        sys.exit(0)
+
+
 def main():
+    _die_with_parent()
     sys.stderr = _CappedStderr(sys.stderr)  # bound our diagnostics before anything prints
     GLib.log_set_writer_func(_bound_glib_log)  # route C g_log through the cap too
 
