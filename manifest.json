@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "knappkevin.terminal-wallpaper",
   "name": "Terminal Wallpaper",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "author": "Kevin Knapp",
   "license": "MIT",
   "description": "Run a terminal wallpaper on top of your existing wallpaper. Double-click wallpaper to configure.",

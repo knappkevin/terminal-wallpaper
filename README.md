@@ -5,17 +5,13 @@ Run a terminal wallpaper on top of your existing desktop wallpaper. Double-click
 ## Features
 
 - **Double-click to configure**
-- **Terminal color palette and backgrounds hot-swap with theme switch**
-- **Terminal output overlays onto theme wallpaper** 
-- **Multiple terminals**: one tab each, every one with its own command, layout and look
-- **Quick picks**: one-click commands, add or remove your own
-- **Edit on screen**: drag to move, corners to resize
-- **Centred output**: programs that draw in the corner, like fastfetch and donut, sit in the middle
-- **Pauses when hidden**: behind windows, fullscreen apps, the lock screen, or a sleeping display (can be switched off)
+- **Theme color palette matching**
+- **Multiple terminals render at a time**
+- **Save command presets**
 
 ![donut](/examples/donut.gif)
 
-![fastfetch](/examples/fastfetch.png)
+![Multiple terminals](/examples/multiple-terminals.png)
 
 
 ## Install
@@ -33,36 +29,29 @@ omarchy plugin add https://github.com/knappkevin/terminal-wallpaper.git --enable
 
 ## Example Commands
 
-Omarchy screensaver overlay
-```sh
-while true; do ttfx -i ~/.config/omarchy/branding/screensaver.txt --frame-rate 40 --canvas-width 0 --canvas-height 0 --reuse-canvas --anchor-canvas c --anchor-text c --random-effect --no-eol --no-restore-cursor; done
-```
-
-Know the risks of downloading from aur
 ```sh
 fastfetch                       # larp
 btop                            # system monitor TUI
-journalctl -f -n 40 --no-pager -o short   # live log
-cmatrix                         # matrix rain
+cmatrix                         # from aur cmatrix-git
 donut                           # from aur donut.c
+cava                            # audio visualizer
 asciiquarium --transparent      # from aur asciiquarium-git
 cbonsai -li                     # from aur cbonsai
+journalctl -f -n 40 --no-pager -o short   # live log
 game of life                    # from idk
 
 ```
 
-## Runtime IPC
+## Runtime IPC (ignorable and unneeded)
 
 ```sh
-omarchy-shell terminal-wallpaper open         # open config menu
-omarchy-shell terminal-wallpaper openTerminal 1   # open it on the second terminal's tab
+omarchy-shell terminal-wallpaper open
 omarchy-shell terminal-wallpaper close
 omarchy-shell terminal-wallpaper toggle
-omarchy-shell terminal-wallpaper refresh      # re-apply settings
-omarchy-shell terminal-wallpaper setCommand 'fastfetch'   # fill in the first terminal's command; press Run to apply
+omarchy-shell terminal-wallpaper refresh
 ```
 
-## Remove
+## Uninstall Plugin
 
 ```sh
 omarchy plugin remove knappkevin.terminal-wallpaper

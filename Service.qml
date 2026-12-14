@@ -107,7 +107,10 @@ Item {
       { label: "Screensaver", command: screensaverCommand, bin: "ttfx" },
       { label: "fastfetch", command: "fastfetch" },
       { label: "btop", command: "btop" },
-      { label: "cmatrix", command: "cmatrix", install: "omarchy pkg add cmatrix" },
+      // Rainbow (the theme palette, cycled per column, which is the closest
+      // stock cmatrix gets to a gradient), bold, asynchronous, characters
+      // changing as they fall, stepping half as fast as the default.
+      { label: "cmatrix", command: "cmatrix -abk -u 2", install: "omarchy pkg aur add cmatrix-git" },
       { label: "donut", command: "donut", install: "omarchy pkg aur add donut.c" },
       // cava draws in the terminal's default colour, which follows the theme.
       { label: "cava", command: "cava", install: "omarchy pkg add cava" }
@@ -358,6 +361,12 @@ Item {
     }
   }
 
+  // Re-run the check on demand: after installing a missing package nothing
+  // else would notice, since the plugin stays up across a package install.
+  function checkDeps() {
+    if (!depCheck.running) depCheck.running = true
+  }
+
   // Change-wallpaper tile: delegates to the stock background switcher.
   Process {
     id: bgSwitchProc
@@ -586,6 +595,7 @@ Item {
     beginEdit()
     adding = false
     menuOpen = true
+    if (!depsOk) checkDeps()  // packages may have been installed since
     checkMissing()
     refreshWallpaper()
     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
@@ -863,7 +873,8 @@ Item {
     function openTerminal(index: int) { root.openTerminalMenu(index) }
     function close() { root.closeMenu() }
     function toggle() { root.menuOpen ? root.closeMenu() : root.openMenu() }
-    function refresh() { root.nudgeHelper() }
+    // Re-checks dependencies too: the usual reason to press Refresh is that they were just installed.
+    function refresh() { root.checkDeps(); root.nudgeHelper() }
     // Fills the first terminal's command field and opens the menu on it, so
     // applying it takes the user's own Run. Anything that can reach this IPC
     // must not be able to store a command that runs at every login unseen.
@@ -1226,7 +1237,8 @@ Item {
           Item {
             id: header
             width: parent.width
-            height: Math.max(titleText.implicitHeight, windowButtons.implicitHeight) + Style.spacing.sm
+            height: Math.max(titleText.implicitHeight, windowButtons.implicitHeight) + Style.spacing.lg
+            HoverHandler { cursorShape: Qt.SizeAllCursor }
             DragHandler {
               target: card
               xAxis.minimum: 0
@@ -1236,7 +1248,18 @@ Item {
               onActiveChanged: if (active) card.dragged = true
             }
             Text {
+              id: gripGlyph
+              anchors.left: parent.left
+              anchors.verticalCenter: parent.verticalCenter
+              text: "⠿"
+              color: Commons.Color.muted
+              font.family: Style.font.family
+              font.pixelSize: Style.font.body
+            }
+            Text {
               id: titleText
+              anchors.left: gripGlyph.right
+              anchors.leftMargin: Style.spacing.sm
               anchors.verticalCenter: parent.verticalCenter
               text: "Terminal Wallpaper"
               color: Commons.Color.menu.text
@@ -1679,6 +1702,70 @@ Item {
                 }
               }
             }
+          }
+        }
+        // The card's outer border is the window edge: dragging any side
+        // moves it.
+        Item {
+          anchors.left: parent.left
+          anchors.right: parent.right
+          anchors.top: parent.top
+          height: card.contentTopInset
+          HoverHandler { cursorShape: Qt.SizeAllCursor }
+          DragHandler {
+            target: card
+            xAxis.minimum: 0
+            xAxis.maximum: editorArea.width - card.width
+            yAxis.minimum: 0
+            yAxis.maximum: editorArea.height - card.height
+            onActiveChanged: if (active) card.dragged = true
+          }
+        }
+        Item {
+          anchors.left: parent.left
+          anchors.top: parent.top
+          anchors.topMargin: card.contentTopInset
+          anchors.bottom: parent.bottom
+          width: Style.space(12)
+          HoverHandler { cursorShape: Qt.SizeAllCursor }
+          DragHandler {
+            target: card
+            xAxis.minimum: 0
+            xAxis.maximum: editorArea.width - card.width
+            yAxis.minimum: 0
+            yAxis.maximum: editorArea.height - card.height
+            onActiveChanged: if (active) card.dragged = true
+          }
+        }
+        Item {
+          anchors.right: parent.right
+          anchors.top: parent.top
+          anchors.topMargin: card.contentTopInset
+          anchors.bottom: parent.bottom
+          width: Style.space(12)
+          HoverHandler { cursorShape: Qt.SizeAllCursor }
+          DragHandler {
+            target: card
+            xAxis.minimum: 0
+            xAxis.maximum: editorArea.width - card.width
+            yAxis.minimum: 0
+            yAxis.maximum: editorArea.height - card.height
+            onActiveChanged: if (active) card.dragged = true
+          }
+        }
+        Item {
+          anchors.left: parent.left
+          anchors.right: parent.right
+          anchors.bottom: parent.bottom
+          height: Style.space(12)
+          HoverHandler { cursorShape: Qt.SizeAllCursor }
+          DragHandler {
+            target: card
+            xAxis.minimum: 0
+            xAxis.maximum: editorArea.width - card.width
+            yAxis.minimum: 0
+            yAxis.maximum: editorArea.height - card.height
+            onActiveChanged: if (active) card.dragged = true
           }
         }
       }

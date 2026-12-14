@@ -898,7 +898,25 @@ class TerminalWallpaper:
             win.get_screen().connect("monitors-changed", self._on_monitors_changed)
             self._screen_monitors_connected = True
         for slot in row:
-            self.spawn(slot.terminal)
+            self._spawn_when_sized(slot.terminal)
+
+    def _spawn_when_sized(self, terminal, tries=0):
+        """Spawn once the terminal has its real allocation.
+
+        show_all() only queues the size request; until the next allocation
+        pass VTE still reports its default 80x24 pty, so a program that reads
+        its size once at startup (cava) would draw as if the terminal were 24
+        rows tall. Poll briefly, then spawn regardless rather than not at all.
+        """
+        allocated = (terminal.get_realized()
+                     and terminal.get_allocated_width() > 1
+                     and terminal.get_allocated_height() > 1
+                     and terminal.get_column_count() > 2)
+        if allocated or tries >= 40:  # ~2 s
+            self.spawn(terminal)
+            return GLib.SOURCE_REMOVE
+        GLib.timeout_add(50, self._spawn_when_sized, terminal, tries + 1)
+        return GLib.SOURCE_REMOVE
 
     def _build_slot(self, fixed, visual, monitor, geom, k, tcfg, theme):
         """Create terminal k's tint, VTE and gate (bottom to top) in `fixed`."""
